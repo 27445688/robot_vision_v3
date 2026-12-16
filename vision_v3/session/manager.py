@@ -1,0 +1,112 @@
+"""Multi-robot SessionManager orchestrating concurrent RobotSessions over shared GPU pools."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from vision_v3.compat.v2_adapter import LegacyV2CompatAdapter
+from vision_v3.config import (
+    LiveCalibrationStore,
+    RobotRegistryConfig,
+    ServerConfig,
+)
+from vision_v3.core.clock import ClockRecorder
+from vision_v3.gallery.manager import MultiTenantGalleryManager
+from vision_v3.inference.pool import SharedGpuInferencePool
+from vision_v3.semantic.service import UnifiedSemanticService
+from vision_v3.session.robot_session import RobotSession
+
+
+class SessionManager:
+    """Owns shared stateless pools and manages N concurrent per-robot sessions."""
+
+    def __init__(
+        self,
+        server_config: ServerConfig | None = None,
+        *,
+        calibration_store: LiveCalibrationStore | None = None,
+        robot_registry: RobotRegistryConfig | None = None,
+        gpu_pool: SharedGpuInferencePool | None = None,
+        semantic_service: UnifiedSemanticService | None = None,
+        gallery_manager: MultiTenantGalleryManager | None = None,
+        clock_recorder: ClockRecorder | None = None,
+    ) -> None:
+        self.server_config = server_config or ServerConfig()
+        self.calibration_store = calibration_store or LiveCalibrationStore()
+        self.robot_registry = robot_registry or RobotRegistryConfig()
+        self.gpu_pool = gpu_pool or SharedGpuInferencePool(self.server_config.gpu_pool)
+        self.semantic_service = semantic_service or UnifiedSemanticService(self.server_config.semantic_vlm)
+        self.gallery_manager = gallery_manager or MultiTenantGalleryManager(
+            self.server_config.gallery,
+            embed_fn=self.gpu_pool.face_reid_backend.embed_crop,
+            weights_signature=self.gpu_pool.face_reid_backend.weights_signature(),
+        )
+        self.clock_recorder = clock_recorder or ClockRecorder(self.server_config.service.clock_log_path)
+        self.compat_adapter = (
+            LegacyV2CompatAdapter(self.server_config.compat_v2)
+            if self.server_config.compat_v2.enabled
+            else None
+        )
+        self._lock = threading.RLock()
+        self._sessions: dict[str, RobotSession] = {}
+
+    def get_or_create(self, robot_id: str) -> RobotSession:
+        rid = robot_id.strip()
+        if not rid:
+            raise ValueError("robot_id must be non-empty")
+        with self._lock:
+            existing = self._sessions.get(rid)
+            if existing is not None:
+                return existing
+            if len(self._sessions) >= self.server_config.service.max_concurrent_robots:
+                self._evict_idle_locked()
+            if len(self._sessions) >= self.server_config.service.max_concurrent_robots:
+                raise RuntimeError(
+                    f"max_concurrent_robots ({self.server_config.service.max_concurrent_robots}) reached"
+                )
+            profile = self.robot_registry.profile_for(rid)
+            session = RobotSession(
+                rid,
+                profile,
+                gpu_pool=self.gpu_pool,
+                semantic_service=self.semantic_service,
+                gallery_manager=self.gallery_manager,
+                calibration_store=self.calibration_store,
+                clock_recorder=self.clock_recorder,
+                compat_adapter=self.compat_adapter,
+            )
+            self._sessions[rid] = session
+            return session
+
+    def _evict_idle_locked(self) -> int:
+        cutoff = time.monotonic() - self.server_config.service.session_idle_timeout_s
+        stale = [rid for rid, sess in self._sessions.items() if sess.last_active_mono < cutoff]
+        for rid in stale:
+            del self._sessions[rid]
+        return len(stale)
+
+    def remove(self, robot_id: str) -> bool:
+        with self._lock:
+            return self._sessions.pop(robot_id, None) is not None
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [sess.state_snapshot() for sess in self._sessions.values()]
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            active_robots = sorted(self._sessions.keys())
+        return {
+            "status": "ok",
+            "active_robots": len(active_robots),
+            "max_concurrent_robots": self.server_config.service.max_concurrent_robots,
+            "calibration_version": self.calibration_store.version,
+            "gpu_pool": self.gpu_pool.stats(),
+            "clock_summary": self.clock_recorder.summary(),
+        }
+
+    def close(self) -> None:
+        self.gpu_pool.close()
+        self.gallery_manager.close()

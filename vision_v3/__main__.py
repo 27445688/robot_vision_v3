@@ -1,0 +1,95 @@
+"""CLI entrypoint for Robot Vision V3 (serve, check-config, export-schema, bench)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+
+from vision_v3.config import (
+    LiveCalibrationStore,
+    load_calibration_config,
+    load_robot_registry,
+    load_server_config,
+)
+from vision_v3.contracts.messages import export_json_schemas
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="robot-vision-v3", description="Robot Vision V3 Cloud Service")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    check_p = sub.add_parser("check-config", help="Validate server, calibration, and robot registry JSONs")
+    check_p.add_argument("--server", default="config/server.json")
+    check_p.add_argument("--calibration", default="config/calibration.json")
+    check_p.add_argument("--robots", default="config/robots.example.json")
+
+    schema_p = sub.add_parser("export-schema", help="Export 3-end JSON Schemas for Embedded & Brain CI")
+    schema_p.add_argument("--output", type=Path, default=None)
+
+    serve_p = sub.add_parser("serve", help="Run the FastAPI cloud gateway")
+    serve_p.add_argument("--server", default="config/server.json")
+    serve_p.add_argument("--calibration", default="config/calibration.json")
+    serve_p.add_argument("--robots", default="config/robots.example.json")
+
+    bench_p = sub.add_parser("bench", help="Run offline multi-robot concurrency & 6-stage clock benchmark")
+    bench_p.add_argument("--robots", type=int, default=16)
+    bench_p.add_argument("--frames", type=int, default=12)
+
+    args = parser.parse_args(argv)
+    if args.command == "check-config":
+        srv = load_server_config(args.server)
+        cal = load_calibration_config(args.calibration)
+        reg = load_robot_registry(args.robots)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "port": srv.service.port,
+                    "max_concurrent_robots": srv.service.max_concurrent_robots,
+                    "det_pose_buckets": srv.gpu_pool.det_pose.batch_buckets,
+                    "robots_configured": sorted(reg.robots.keys()),
+                    "attention_doa_cone_deg": cal.attention.doa_cone_deg,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "export-schema":
+        text = json.dumps(export_json_schemas(), ensure_ascii=False, indent=2) + "\n"
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text, encoding="utf-8")
+        else:
+            print(text)
+        return 0
+
+    if args.command == "bench":
+        from benchmarks.bench_concurrency import run_benchmark
+
+        report = asyncio.run(run_benchmark(num_robots=args.robots, frames_per_robot=args.frames))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "serve":
+        import uvicorn
+
+        from vision_v3.gateway.http_api import create_app
+        from vision_v3.session.manager import SessionManager
+
+        srv = load_server_config(args.server)
+        cal = LiveCalibrationStore(load_calibration_config(args.calibration))
+        reg = load_robot_registry(args.robots)
+        mgr = SessionManager(srv, calibration_store=cal, robot_registry=reg)
+        app = create_app(mgr)
+        uvicorn.run(app, host=srv.service.host, port=srv.service.port)
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

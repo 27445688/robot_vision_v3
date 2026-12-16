@@ -1,0 +1,382 @@
+"""Per-robot lightweight session coordinating FrameRing, 3D WorldState, Attention, and VLM."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from vision_v3.attention.engine import AttentionDecision, MultiPersonAttentionEngine
+from vision_v3.compat.v2_adapter import LegacyV2CompatAdapter
+from vision_v3.config import LiveCalibrationStore, RobotProfile
+from vision_v3.contracts.messages import (
+    AsrEvent,
+    EmbeddedTelemetry,
+    GazeTargetCommand,
+    VisionDirective,
+    VisionFeedback,
+)
+from vision_v3.core.clock import ClockRecorder, PipelineSpan
+from vision_v3.core.frame_ring import FrameRing
+from vision_v3.core.types import Detection3D, FaceObservation, Person3D, StereoFrame, WorldSnapshot
+from vision_v3.gallery.manager import MultiTenantGalleryManager
+from vision_v3.inference.pool import SharedGpuInferencePool
+from vision_v3.perception.fusion import PersonFaceReIDFusion
+from vision_v3.perception.stereo import (
+    camera_to_robot_angles,
+    check_face_liveness,
+    pixel_depth_to_vec3,
+    sample_depth_median,
+)
+from vision_v3.perception.wholebody_geometry import (
+    FacialCueTracker,
+    LipActivityTracker,
+    WaveActivityTracker,
+    associate_held_objects_3d,
+    estimate_head_pose,
+    extract_hand_gestures,
+)
+from vision_v3.semantic.service import UnifiedSemanticService
+from vision_v3.semantic.trigger import SemanticTriggerPolicy
+
+
+@dataclass(slots=True)
+class FrameStepResult:
+    snapshot: WorldSnapshot
+    attention: AttentionDecision
+    gaze_command: GazeTargetCommand
+    feedback: VisionFeedback | None = None
+    compat_v2: dict[str, Any] = field(default_factory=dict)
+    clock_record: dict[str, Any] = field(default_factory=dict)
+
+
+class RobotSession:
+    """Pure-memory stateful session (~few MB) for one connected desktop robot."""
+
+    def __init__(
+        self,
+        robot_id: str,
+        profile: RobotProfile,
+        *,
+        gpu_pool: SharedGpuInferencePool,
+        semantic_service: UnifiedSemanticService,
+        gallery_manager: MultiTenantGalleryManager,
+        calibration_store: LiveCalibrationStore,
+        clock_recorder: ClockRecorder,
+        compat_adapter: LegacyV2CompatAdapter | None = None,
+    ) -> None:
+        self.robot_id = robot_id
+        self.profile = profile
+        self.gpu_pool = gpu_pool
+        self.semantic_service = semantic_service
+        self.gallery_manager = gallery_manager
+        self.calibration_store = calibration_store
+        self.clock_recorder = clock_recorder
+        self.compat_adapter = compat_adapter
+
+        self.frame_ring: FrameRing[WorldSnapshot] = FrameRing(maxlen=32)
+        self.lip_tracker = LipActivityTracker()
+        self.wave_tracker = WaveActivityTracker()
+        self.facial_cue_tracker = FacialCueTracker()
+        self.fusion = PersonFaceReIDFusion()
+        self.attention = MultiPersonAttentionEngine(robot_id, profile)
+        self.trigger_policy = SemanticTriggerPolicy()
+
+        self._last_stereo_ms: int = 0
+        self._last_depth_map: np.ndarray | None = None
+        self._last_attention: AttentionDecision | None = None
+        self._last_feedback: VisionFeedback | None = None
+        self._last_active_mono: float = time.monotonic()
+        self._frames_processed: int = 0
+
+    @property
+    def last_active_mono(self) -> float:
+        return self._last_active_mono
+
+    def update_telemetry(self, telemetry: EmbeddedTelemetry) -> None:
+        self._last_active_mono = time.monotonic()
+        self.attention.update_telemetry(telemetry)
+
+    async def process_frame(self, frame: StereoFrame) -> FrameStepResult:
+        self._last_active_mono = time.monotonic()
+        cal = self.calibration_store.current
+        span = PipelineSpan(robot_id=self.robot_id, frame_id=frame.frame_id, trigger="frame")
+        span.record("capture_age_ms", max(0.0, float(frame.received_ts_ms - frame.device_ts_ms)))
+
+        # Decide whether to run stereo depth on this frame (throttled to stereo_depth.target_hz)
+        stereo_interval_ms = 1000.0 / max(1.0, self.gpu_pool.config.stereo_depth.target_hz)
+        run_stereo = (
+            frame.is_stereo
+            and (self._last_depth_map is None or (frame.device_ts_ms - self._last_stereo_ms) >= stereo_interval_ms)
+        )
+
+        # 1. Shared GPU fast inference (DetPose || Stereo -> FaceReID)
+        fast = await self.gpu_pool.infer_frame(frame, self.profile.stereo, run_stereo=run_stereo)
+        span.record("batch_queue_ms", fast.max_queue_wait_ms)
+        span.record("fast_infer_ms", fast.total_infer_ms)
+
+        if fast.stereo_depth is not None:
+            self._last_depth_map = fast.stereo_depth.value.depth_map_m
+            self._last_stereo_ms = frame.device_ts_ms
+        depth_map = self._last_depth_map
+
+        # 2. Host-side 3D stereo projection, whole-body geometry, ReID fusion & attention
+        with span.measure("fusion_attn_ms"):
+            w, h = frame.width, frame.height
+            people: list[Person3D] = []
+            reid_list = fast.face_reid.value.body_reid_embeddings if fast.face_reid is not None else []
+            for idx, raw_p in enumerate(fast.det_pose.value.people):
+                reid_emb = reid_list[idx] if idx < len(reid_list) else None
+                pid = f"person_{raw_p.track_id}" if raw_p.track_id is not None else f"person_tmp_{idx + 1}"
+                p = Person3D(
+                    person_id=pid,
+                    body_track_id=raw_p.track_id,
+                    body_box=raw_p.box.clipped(w, h),
+                    confidence=raw_p.confidence,
+                    keypoints=raw_p.keypoints,
+                    reid_embedding=reid_emb,
+                )
+                # 3D metric depth & robot-base angles
+                z_m = sample_depth_median(
+                    depth_map,
+                    p.body_box,
+                    frame_width=w,
+                    frame_height=h,
+                    min_m=cal.stereo.near_field_min_m,
+                    max_m=cal.stereo.near_field_max_m,
+                )
+                if z_m is not None:
+                    cx, cy = p.body_box.center
+                    vec = pixel_depth_to_vec3(cx, cy, z_m, self.profile.stereo, frame_width=w, frame_height=h)
+                    if vec is not None:
+                        p.position_3d = vec
+                        az, el = camera_to_robot_angles(
+                            vec,
+                            neck_yaw_deg=frame.neck_yaw_deg,
+                            neck_pitch_deg=frame.neck_pitch_deg,
+                            profile=self.profile.stereo,
+                        )
+                        p.body_azimuth_deg = az
+                        p.body_elevation_deg = el
+                else:
+                    # Mono fallback azimuth from horizontal pixel center
+                    cx, cy = p.body_box.center
+                    mono_vec = pixel_depth_to_vec3(cx, cy, 1.5, self.profile.stereo, frame_width=w, frame_height=h)
+                    if mono_vec is not None:
+                        az, el = camera_to_robot_angles(
+                            mono_vec,
+                            neck_yaw_deg=frame.neck_yaw_deg,
+                            neck_pitch_deg=frame.neck_pitch_deg,
+                            profile=self.profile.stereo,
+                        )
+                        p.body_azimuth_deg = az
+                        p.body_elevation_deg = el
+
+                p.head_pose = estimate_head_pose(
+                    p.keypoints,
+                    frame_width=w,
+                    frame_height=h,
+                    profile=self.profile.stereo,
+                    thresholds=cal.wholebody,
+                )
+                gestures, finger_ratio = extract_hand_gestures(p.keypoints, p.body_box, cal.wholebody)
+                p.gestures = gestures
+                p.finger_length_ratio = finger_ratio
+                people.append(p)
+
+            faces: list[FaceObservation] = []
+            if fast.face_reid is not None:
+                for rf in fast.face_reid.value.faces:
+                    live_ok, depth_std = check_face_liveness(
+                        depth_map,
+                        rf.box,
+                        frame_width=w,
+                        frame_height=h,
+                        min_depth_std_m=cal.stereo.liveness_min_depth_std_m,
+                        min_m=cal.stereo.near_field_min_m,
+                        max_m=cal.stereo.near_field_max_m,
+                    )
+                    faces.append(
+                        FaceObservation(
+                            box=rf.box.clipped(w, h),
+                            confidence=rf.confidence,
+                            embedding=rf.embedding,
+                            landmarks5=rf.landmarks5,
+                            liveness_depth_std_m=depth_std,
+                            liveness_ok=live_ok,
+                        )
+                    )
+
+            tenant = self.profile.tenant_id
+            people = self.fusion.update(
+                people=people,
+                faces=faces,
+                now_ms=frame.device_ts_ms,
+                thresholds=cal.identity,
+                matcher=lambda emb: self.gallery_manager.match(tenant, emb),
+            )
+
+            # Update per-person temporal lip, waving, and 68-pt facial cues after stable IDs are assigned
+            active_ids: set[str] = set()
+            for p in people:
+                active_ids.add(p.person_id)
+                p.lip_activity = self.lip_tracker.update(p.person_id, p.keypoints, cal.wholebody)
+                p.wave_activity = self.wave_tracker.update(
+                    p.person_id, p.keypoints, p.body_box, p.gestures, cal.wholebody
+                )
+                if p.wave_activity.is_waving and "waving" not in p.gestures:
+                    p.gestures.append("waving")
+                p.facial_cue = self.facial_cue_tracker.update(p.person_id, p.keypoints, cal.wholebody)
+            self.lip_tracker.prune(active_ids)
+            self.wave_tracker.prune(active_ids)
+            self.facial_cue_tracker.prune(active_ids)
+
+            objects = [
+                Detection3D(label=o.label, box=o.box.clipped(w, h), confidence=o.confidence, track_id=o.track_id)
+                for o in fast.det_pose.value.objects
+            ]
+            associate_held_objects_3d(
+                people,
+                objects,
+                depth_map,
+                self.profile.stereo,
+                frame_width=w,
+                frame_height=h,
+                contact_threshold_m=cal.stereo.hand_object_contact_m,
+                min_m=cal.stereo.near_field_min_m,
+                max_m=cal.stereo.near_field_max_m,
+            )
+
+            snapshot = WorldSnapshot(
+                robot_id=self.robot_id,
+                frame=frame,
+                people=people,
+                objects=objects,
+                depth_map_m=depth_map,
+                timings_ms=dict(span.stages),
+            )
+            self.frame_ring.push(snapshot)
+            attention = self.attention.step(snapshot, calibration=cal)
+            self._last_attention = attention
+
+        # 3. Event-driven slow semantic VLM (only runs on scene_change / heartbeat)
+        feedback: VisionFeedback | None = None
+        trig = self.trigger_policy.evaluate_frame(snapshot, attention.events, thresholds=cal.semantic_trigger)
+        if trig.should_run and trig.trigger is not None:
+            with span.measure("semantic_ms"):
+                feedback = await self.semantic_service.analyze(
+                    snapshot,
+                    attention,
+                    trigger=trig.trigger,
+                    calibration=cal,
+                )
+                self._last_feedback = feedback
+        else:
+            span.record("semantic_ms", 0.0)
+
+        # 4. Dispatch & v2 compat projection
+        compat_payloads: dict[str, Any] = {}
+        with span.measure("dispatch_ms"):
+            if self.compat_adapter is not None:
+                target_id = attention.command.target_person_id
+                emo = None
+                if self._last_feedback is not None:
+                    emo = (
+                        self._last_feedback.person_emotions.get(target_id)
+                        if target_id
+                        else None
+                    ) or self._last_feedback.emotion
+                compat_payloads["vision_people"] = self.compat_adapter.vision_people(snapshot, attention)
+                compat_payloads["legacy_face"] = self.compat_adapter.legacy_face(snapshot, attention, emotion=emo)
+                compat_payloads["legacy_gesture"] = self.compat_adapter.legacy_gesture(snapshot, attention)
+                if feedback is not None:
+                    compat_payloads["visualllm_v2"] = self.compat_adapter.visualllm_v2(snapshot, feedback)
+
+        self._frames_processed += 1
+        clock_record = self.clock_recorder.commit(span)
+        return FrameStepResult(
+            snapshot=snapshot,
+            attention=attention,
+            gaze_command=attention.command,
+            feedback=feedback,
+            compat_v2=compat_payloads,
+            clock_record=clock_record,
+        )
+
+    async def handle_asr(self, asr: AsrEvent, *, wait_frame_timeout_s: float = 0.25) -> VisionFeedback | None:
+        """Condition attention and run ASR-aligned unified VLM semantic feedback."""
+        self._last_active_mono = time.monotonic()
+        cal = self.calibration_store.current
+        self.attention.update_asr(asr)
+
+        trig = self.trigger_policy.evaluate_asr(asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger)
+        if not trig.should_run:
+            return None
+
+        # Use FrameRing.shows_after / wait_after to align frame with ASR timestamp
+        snapshot = self.frame_ring.shows_after(max(0, asr.ts_ms - 250))
+        if snapshot is None:
+            snapshot = await self.frame_ring.wait_after(
+                max(0, asr.ts_ms - 250),
+                require_head_still=False,
+                timeout_s=wait_frame_timeout_s,
+            )
+        if snapshot is None:
+            snapshot = self.frame_ring.latest()
+        if snapshot is None:
+            return None
+
+        span = PipelineSpan(robot_id=self.robot_id, frame_id=snapshot.frame.frame_id, trigger="asr")
+        span.metadata["utterance_id"] = asr.utterance_id
+        with span.measure("fusion_attn_ms"):
+            attention = self.attention.step(snapshot, calibration=cal)
+            self._last_attention = attention
+        with span.measure("semantic_ms"):
+            feedback = await self.semantic_service.analyze(
+                snapshot,
+                attention,
+                trigger="asr",
+                calibration=cal,
+                asr=asr,
+            )
+            self._last_feedback = feedback
+        self.clock_recorder.commit(span)
+        return feedback
+
+    async def handle_directive(self, directive: VisionDirective) -> dict[str, Any]:
+        self._last_active_mono = time.monotonic()
+        cal = self.calibration_store.current
+        self.attention.apply_directive(directive, calibration=cal)
+        snapshot = self.frame_ring.latest()
+        result: dict[str, Any] = {"ok": True, "request_id": directive.request_id, "action": directive.action}
+        if snapshot is not None:
+            attention = self.attention.step(snapshot, calibration=cal)
+            self._last_attention = attention
+            result["gaze_target"] = attention.command.model_dump()
+            trig = self.trigger_policy.evaluate_directive(directive, now_ms=directive.ts_ms)
+            if trig.should_run:
+                fb = await self.semantic_service.analyze(
+                    snapshot,
+                    attention,
+                    trigger="directive",
+                    calibration=cal,
+                    directive=directive,
+                )
+                self._last_feedback = fb
+                result["feedback"] = fb.model_dump()
+        return result
+
+    def state_snapshot(self) -> dict[str, Any]:
+        snap = self.frame_ring.latest()
+        return {
+            "robot_id": self.robot_id,
+            "tenant_id": self.profile.tenant_id,
+            "mic_mount": self.profile.mic_mount,
+            "frames_processed": self._frames_processed,
+            "frame_ring": self.frame_ring.stats(),
+            "gaze_target": self._last_attention.command.model_dump() if self._last_attention else None,
+            "latest_feedback": self._last_feedback.model_dump() if self._last_feedback else None,
+            "people_count": len(snap.people) if snap else 0,
+        }

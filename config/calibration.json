@@ -1,0 +1,60 @@
+{
+  "stereo": {
+    "near_field_min_m": 0.25,
+    "near_field_max_m": 3.5,
+    "engaged_zone_m": 2.0,
+    "liveness_min_depth_std_m": 0.015,
+    "hand_object_contact_m": 0.18
+  },
+  "wholebody": {
+    "facing_max_yaw_deg": 28.0,
+    "facing_max_pitch_deg": 24.0,
+    "lip_mar_active_threshold": 0.018,
+    "lip_window_frames": 8,
+    "single_finger_min_ratio": 0.12,
+    "wave_window_frames": 10,
+    "wave_min_reversals": 2,
+    "wave_min_amplitude_ratio": 0.15,
+    "wave_head_exclusion_ratio": 0.28,
+    "expr_window_frames": 6,
+    "expr_delta_threshold": 0.08
+  },
+  "identity": {
+    "face_similarity_threshold": 0.42,
+    "face_min_margin": 0.05,
+    "face_vote_window": 7,
+    "face_min_votes": 4,
+    "reid_similarity_threshold": 0.68,
+    "reid_hold_ms": 60000,
+    "identity_hold_ms": 3000,
+    "identity_track_hold_ms": 600000,
+    "crowd_iou": 0.3
+  },
+  "attention": {
+    "doa_cone_deg": 22.0,
+    "doa_fresh_ms": 1500,
+    "speaker_post_dwell_ms": 3000,
+    "wave_greet_dwell_ms": 2500,
+    "wave_cooldown_ms": 6000,
+    "newcomer_glance_ms": 1200,
+    "newcomer_cooldown_ms": 8000,
+    "ambient_switch_margin": 0.2,
+    "ambient_switch_dwell_ms": 1500,
+    "directive_default_ttl_ms": 8000,
+    "weights": {
+      "doa": 0.35,
+      "lip": 0.30,
+      "facing": 0.20,
+      "distance": 0.15
+    }
+  },
+  "semantic_trigger": {
+    "min_event_interval_ms": 1200,
+    "heartbeat_interval_ms": 6000,
+    "asr_min_chars": 2,
+    "visual_trigger_keywords": [
+      "看", "这个", "那个", "手里", "拿", "桌", "穿", "衣服", "表情",
+      "谁", "左边", "右边", "前面", "后面", "颜色", "字", "像", "好看"
+    ]
+  }
+}

@@ -1,0 +1,447 @@
+"""Multi-person 5-state social attention engine (3D Vision + Embedded DOA + Lip + ASR).
+
+Eliminates both naive "largest 2D face wins" and jerky frame-by-frame argmax switching:
+  1. Aligns visual 3D azimuth with embedded DOA (supports mic_mount='base' or 'head').
+  2. Breaks close-seated multi-person DOA ambiguity using RTMW 68-pt lip motion + facing + 3D distance.
+  3. Runs a 5-state social FSM with hysteresis margins & polite post-speech dwell times:
+       LOCKED_DIRECTIVE -> LOCKED_SPEAKER -> GLANCE_NEWCOMER -> AMBIENT_ENGAGED -> IDLE
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from vision_v3.config import HostCalibrationConfig, RobotProfile
+from vision_v3.contracts.messages import (
+    AsrEvent,
+    EmbeddedTelemetry,
+    GazeTargetCommand,
+    VisionDirective,
+)
+from vision_v3.core.types import Person3D, WorldSnapshot
+
+
+def angle_diff_deg(a: float, b: float) -> float:
+    return abs(((a - b + 180.0) % 360.0) - 180.0)
+
+
+@dataclass(slots=True)
+class _ActiveDirective:
+    request_id: str
+    target_name: str | None
+    target_person_id: str | None
+    expires_at_ms: int
+
+
+@dataclass(slots=True)
+class AttentionDecision:
+    command: GazeTargetCommand
+    target_person: Person3D | None
+    active_speaker: Person3D | None
+    scores: dict[str, float] = field(default_factory=dict)
+    events: list[str] = field(default_factory=list)
+
+
+class MultiPersonAttentionEngine:
+    """Stateful per-robot attention arbiter driving embedded gaze and brain context."""
+
+    def __init__(self, robot_id: str, profile: RobotProfile) -> None:
+        self.robot_id = robot_id
+        self.profile = profile
+        self._directive: _ActiveDirective | None = None
+        self._current_target_id: str | None = None
+        self._current_mode: str = "idle"
+        self._speaker_id: str | None = None
+        self._speaker_hold_until_ms: int = 0
+        self._wave_target_id: str | None = None
+        self._wave_until_ms: int = 0
+        self._wave_return_id: str | None = None
+        self._last_wave_by_person: dict[str, int] = {}
+        self._glance_target_id: str | None = None
+        self._glance_until_ms: int = 0
+        self._glance_return_id: str | None = None
+        self._last_glance_ms: int = 0
+        self._challenger_id: str | None = None
+        self._challenger_since_ms: int = 0
+        self._known_people: set[str] = set()
+        self._last_speaker_reported: str | None = None
+        self._latest_telemetry: EmbeddedTelemetry | None = None
+        self._latest_asr: AsrEvent | None = None
+
+    def update_telemetry(self, telemetry: EmbeddedTelemetry) -> None:
+        self._latest_telemetry = telemetry
+
+    def update_asr(self, asr: AsrEvent) -> None:
+        self._latest_asr = asr
+
+    def apply_directive(
+        self,
+        directive: VisionDirective,
+        *,
+        calibration: HostCalibrationConfig,
+    ) -> None:
+        if directive.action in ("release_gaze", "cancel_directive"):
+            self._directive = None
+            return
+        if directive.action == "look_at":
+            ttl = directive.ttl_ms or calibration.attention.directive_default_ttl_ms
+            self._directive = _ActiveDirective(
+                request_id=directive.request_id,
+                target_name=directive.target_name,
+                target_person_id=directive.target_person_id,
+                expires_at_ms=directive.ts_ms + ttl,
+            )
+
+    def _person_azimuth_for_doa(self, person: Person3D) -> float | None:
+        if self.profile.mic_mount == "head":
+            if person.position_3d is not None:
+                return person.position_3d.camera_azimuth_deg
+            return person.body_azimuth_deg
+        return person.body_azimuth_deg
+
+    def _score_person(
+        self,
+        person: Person3D,
+        *,
+        now_ms: int,
+        calibration: HostCalibrationConfig,
+    ) -> tuple[float, float]:
+        """Return (speaker_score, ambient_score) in [0, 1]."""
+        st = calibration.stereo
+        att = calibration.attention
+        w = att.weights
+
+        # Distance score: near-field engaged zone gets 1.0, decays smoothly to near_field_max_m
+        dist = person.distance_m
+        if dist is None:
+            dist_score = 0.5
+        elif dist <= st.engaged_zone_m:
+            dist_score = 1.0
+        elif dist >= st.near_field_max_m:
+            dist_score = 0.05
+        else:
+            span = max(0.1, st.near_field_max_m - st.engaged_zone_m)
+            dist_score = max(0.05, 1.0 - (dist - st.engaged_zone_m) / span)
+
+        # Facing / eye-contact score
+        if person.head_pose is not None:
+            if person.head_pose.facing_robot:
+                facing_score = 1.0
+            else:
+                facing_score = max(0.0, 1.0 - abs(person.head_pose.yaw_deg) / 75.0)
+        else:
+            facing_score = 0.45 if person.face is not None else 0.15
+
+        # Visual lip activity score (crucial when two people sit inside the same DOA cone)
+        lip_score = person.lip_activity.score if person.lip_activity is not None else 0.0
+
+        # Embedded DOA alignment score
+        doa_score = 0.0
+        tel = self._latest_telemetry
+        doa_fresh = (
+            tel is not None
+            and tel.doa_deg is not None
+            and tel.vad_active
+            and (now_ms - tel.device_ts_ms) <= att.doa_fresh_ms
+        )
+        if doa_fresh and tel is not None and tel.doa_deg is not None:
+            p_az = self._person_azimuth_for_doa(person)
+            if p_az is not None:
+                delta = angle_diff_deg(p_az, tel.doa_deg)
+                if delta <= att.doa_cone_deg:
+                    doa_score = (1.0 - delta / att.doa_cone_deg) * max(0.25, tel.doa_confidence)
+
+        # Voiceprint / ASR name match boost
+        asr_boost = 0.0
+        asr = self._latest_asr
+        if asr is not None and (now_ms - asr.ts_ms) <= 4000:
+            if (
+                asr.speaker_name
+                and person.name
+                and person.identity_state == "identified"
+                and asr.speaker_name.strip().lower() == person.name.strip().lower()
+            ):
+                asr_boost = 0.35
+
+        weight_sum = max(1e-6, w.doa + w.lip + w.facing + w.distance)
+        speaker_score = (
+            w.doa * doa_score + w.lip * lip_score + w.facing * facing_score + w.distance * dist_score
+        ) / weight_sum + asr_boost
+        speaker_score = min(1.0, speaker_score)
+
+        # Ambient engagement prioritizes near-field presence + eye contact + mild continuity
+        continuity = 0.08 if person.person_id == self._current_target_id else 0.0
+        ambient_score = min(1.0, 0.48 * dist_score + 0.44 * facing_score + continuity)
+        return round(speaker_score, 4), round(ambient_score, 4)
+
+    def _detect_events(
+        self,
+        valid_people: list[Person3D],
+        active_speaker: Person3D | None,
+        calibration: HostCalibrationConfig,
+    ) -> tuple[list[str], list[Person3D]]:
+        events: list[str] = []
+        current_ids = {p.person_id for p in valid_people}
+        entered_ids = current_ids - self._known_people
+        left_ids = self._known_people - current_ids
+        newcomers: list[Person3D] = []
+        for pid in sorted(entered_ids):
+            events.append(f"person_entered:{pid}")
+            p = next((item for item in valid_people if item.person_id == pid), None)
+            if p is not None and (p.distance_m is None or p.distance_m <= calibration.stereo.engaged_zone_m):
+                newcomers.append(p)
+        for pid in sorted(left_ids):
+            events.append(f"person_left:{pid}")
+        self._known_people = current_ids
+
+        for p in valid_people:
+            if p.is_waving:
+                events.append(f"person_waving:{p.person_id}")
+            elif "hand_raised" in p.gestures:
+                events.append(f"hand_raised:{p.person_id}")
+            if p.expression_changed:
+                hint = (p.facial_cue.cue_hint if p.facial_cue else None) or "shift"
+                events.append(f"expression_changed:{p.person_id}:{hint}")
+            if p.held_objects:
+                events.append(f"object_presented:{p.person_id}:{p.held_objects[0]}")
+
+        spk_id = active_speaker.person_id if active_speaker else None
+        if spk_id is not None and spk_id != self._last_speaker_reported:
+            events.append(f"speaker_changed:{spk_id}")
+            self._last_speaker_reported = spk_id
+        return events, newcomers
+
+    def step(
+        self,
+        snapshot: WorldSnapshot,
+        *,
+        calibration: HostCalibrationConfig,
+        ttl_ms: int = 500,
+    ) -> AttentionDecision:
+        now_ms = snapshot.frame.device_ts_ms
+        st = calibration.stereo
+        att = calibration.attention
+
+        # Filter to live (anti-spoofed) people inside desktop near-field bounds
+        valid_people = [
+            p
+            for p in snapshot.people
+            if p.liveness_ok
+            and (p.distance_m is None or (st.near_field_min_m <= p.distance_m <= st.near_field_max_m))
+        ]
+
+        # Check explicit ASR name-based directive ("看张三") if no explicit HTTP directive active
+        if self._directive is not None and now_ms >= self._directive.expires_at_ms:
+            self._directive = None
+
+        speaker_scores: dict[str, float] = {}
+        ambient_scores: dict[str, float] = {}
+        for p in valid_people:
+            s_score, a_score = self._score_person(p, now_ms=now_ms, calibration=calibration)
+            speaker_scores[p.person_id] = s_score
+            ambient_scores[p.person_id] = a_score
+
+        # Identify active speaker if VAD or lip+ASR indicates active speech
+        tel = self._latest_telemetry
+        vad_fresh = bool(tel and tel.vad_active and (now_ms - tel.device_ts_ms) <= att.doa_fresh_ms)
+        asr_fresh = bool(self._latest_asr and (now_ms - self._latest_asr.ts_ms) <= 1500)
+        active_speaker: Person3D | None = None
+        if valid_people and (vad_fresh or asr_fresh):
+            best_p = max(valid_people, key=lambda p: speaker_scores[p.person_id])
+            if speaker_scores[best_p.person_id] >= 0.42:
+                active_speaker = best_p
+                self._speaker_id = best_p.person_id
+                self._speaker_hold_until_ms = now_ms + att.speaker_post_dwell_ms
+
+        events, newcomers = self._detect_events(valid_people, active_speaker, calibration)
+
+        # --- 5-State Social Attention Arbitration ---
+        chosen: Person3D | None = None
+        mode: str = "idle"
+        state: str = "idle"
+        reason: str = "no_engaged_person"
+        request_id: str | None = None
+
+        # State 1: LOCKED_DIRECTIVE (highest priority)
+        if self._directive is not None:
+            mode = "directive"
+            request_id = self._directive.request_id
+            if self._directive.target_person_id:
+                chosen = next((p for p in valid_people if p.person_id == self._directive.target_person_id), None)
+            elif self._directive.target_name:
+                target_lower = self._directive.target_name.strip().lower()
+                chosen = next(
+                    (
+                        p
+                        for p in valid_people
+                        if p.name and p.identity_state == "identified" and p.name.strip().lower() == target_lower
+                    ),
+                    None,
+                )
+            if chosen is not None:
+                state = "tracking"
+                reason = "directive_locked"
+            else:
+                state = "waiting"
+                reason = "directive_target_waiting"
+
+        # State 2: LOCKED_SPEAKER (actively speaking right now takes priority over waving)
+        if mode == "idle" and active_speaker is not None:
+            chosen = active_speaker
+            mode = "speaker"
+            state = "tracking"
+            reason = "active_speaker_doa_lip_locked"
+            self._wave_target_id = None
+            self._glance_target_id = None
+
+        # State 3: WAVE_GREET (prioritize the specific waving person over silent dwell/newcomer/ambient!)
+        if mode == "idle":
+            wavers = [p for p in valid_people if p.is_waving]
+            fresh_wavers = [
+                p
+                for p in wavers
+                if (now_ms - self._last_wave_by_person.get(p.person_id, -10**9)) >= att.wave_cooldown_ms
+            ]
+            if fresh_wavers:
+                # Pick the clearest & closest waving person
+                def _wave_rank(p: Person3D) -> tuple[float, float, float]:
+                    wscore = p.wave_activity.score if p.wave_activity else 0.7
+                    dist = p.distance_m if p.distance_m is not None else 2.5
+                    return (1.0 if p.facing_robot else 0.0, wscore, -dist)
+
+                best_waver = max(fresh_wavers, key=_wave_rank)
+                self._wave_return_id = self._current_target_id
+                self._wave_target_id = best_waver.person_id
+                self._wave_until_ms = now_ms + att.wave_greet_dwell_ms
+                self._last_wave_by_person[best_waver.person_id] = now_ms
+                self._glance_target_id = None
+                chosen = best_waver
+                mode = "wave"
+                state = "tracking"
+                reason = "wave_greet_priority"
+            elif self._wave_target_id is not None and now_ms <= self._wave_until_ms:
+                held_waver = next((p for p in valid_people if p.person_id == self._wave_target_id), None)
+                if held_waver is not None:
+                    chosen = held_waver
+                    mode = "wave"
+                    state = "tracking"
+                    reason = "wave_greet_dwell"
+                else:
+                    self._wave_target_id = None
+            elif self._wave_target_id is not None and now_ms > self._wave_until_ms:
+                self._wave_target_id = None
+                if self._wave_return_id is not None:
+                    self._current_target_id = self._wave_return_id
+                    self._wave_return_id = None
+
+        # State 4: LOCKED_SPEAKER post-speech silent dwell (when nobody is waving)
+        if mode == "idle" and self._speaker_id is not None and now_ms <= self._speaker_hold_until_ms:
+            held = next((p for p in valid_people if p.person_id == self._speaker_id), None)
+            if held is not None:
+                chosen = held
+                mode = "speaker"
+                state = "tracking"
+                reason = "speaker_post_speech_dwell"
+
+        # State 3: GLANCE_NEWCOMER (brief polite glance at newcomer/waver, returns cleanly)
+        if mode == "idle":
+            if self._glance_target_id is not None and now_ms <= self._glance_until_ms:
+                glanced = next((p for p in valid_people if p.person_id == self._glance_target_id), None)
+                if glanced is not None:
+                    chosen = glanced
+                    mode = "glance"
+                    state = "tracking"
+                    reason = "newcomer_polite_glance"
+                else:
+                    self._glance_target_id = None
+            elif (
+                newcomers
+                and self._current_target_id is not None
+                and (now_ms - self._last_glance_ms) >= att.newcomer_cooldown_ms
+            ):
+                candidate = next((p for p in newcomers if p.person_id != self._current_target_id), None)
+                if candidate is not None:
+                    self._glance_return_id = self._current_target_id
+                    self._glance_target_id = candidate.person_id
+                    self._glance_until_ms = now_ms + att.newcomer_glance_ms
+                    self._last_glance_ms = now_ms
+                    chosen = candidate
+                    mode = "glance"
+                    state = "tracking"
+                    reason = "newcomer_entered_glance"
+
+        # State 4: AMBIENT_ENGAGED (hysteresis margin + dwell time prevents jerky switching)
+        if mode == "idle" and valid_people:
+            # If returning from a finished glance, prefer previous target if still present
+            if self._glance_target_id is not None and now_ms > self._glance_until_ms:
+                self._glance_target_id = None
+                if self._glance_return_id is not None:
+                    self._current_target_id = self._glance_return_id
+                    self._glance_return_id = None
+
+            best_ambient = max(valid_people, key=lambda p: ambient_scores[p.person_id])
+            current_obj = next((p for p in valid_people if p.person_id == self._current_target_id), None)
+            if current_obj is None:
+                chosen = best_ambient
+                self._challenger_id = None
+                reason = "ambient_initial_lock"
+            elif best_ambient.person_id == current_obj.person_id:
+                chosen = current_obj
+                self._challenger_id = None
+                reason = "ambient_retained"
+            else:
+                margin = ambient_scores[best_ambient.person_id] - ambient_scores[current_obj.person_id]
+                if margin >= att.ambient_switch_margin:
+                    if self._challenger_id != best_ambient.person_id:
+                        self._challenger_id = best_ambient.person_id
+                        self._challenger_since_ms = now_ms
+                        chosen = current_obj
+                        reason = "ambient_switch_confirming"
+                    elif (now_ms - self._challenger_since_ms) >= att.ambient_switch_dwell_ms:
+                        chosen = best_ambient
+                        self._challenger_id = None
+                        reason = "ambient_switched_after_dwell"
+                    else:
+                        chosen = current_obj
+                        reason = "ambient_switch_confirming"
+                else:
+                    self._challenger_id = None
+                    chosen = current_obj
+                    reason = "ambient_hysteresis_hold"
+            mode = "ambient"
+            state = "tracking"
+
+        if chosen is not None:
+            self._current_target_id = chosen.person_id
+            self._current_mode = mode
+        elif mode == "idle":
+            self._current_target_id = None
+            self._current_mode = "idle"
+
+        cmd = GazeTargetCommand(
+            robot_id=self.robot_id,
+            frame_id=snapshot.frame.frame_id,
+            ts_ms=now_ms,
+            expires_at_ms=now_ms + ttl_ms,
+            mode=mode,  # type: ignore[arg-type]
+            state=state,  # type: ignore[arg-type]
+            target_person_id=chosen.person_id if chosen else None,
+            target_name=chosen.name if (chosen and chosen.identity_state == "identified") else None,
+            target_yaw_deg=chosen.body_azimuth_deg if chosen else None,
+            target_pitch_deg=chosen.body_elevation_deg if chosen else None,
+            distance_m=round(chosen.distance_m, 3) if (chosen and chosen.distance_m is not None) else None,
+            confidence=(
+                round(speaker_scores.get(chosen.person_id, chosen.confidence), 3)
+                if chosen
+                else 0.0
+            ),
+            reason=reason,
+            request_id=request_id,
+        )
+        return AttentionDecision(
+            command=cmd,
+            target_person=chosen,
+            active_speaker=active_speaker,
+            scores=speaker_scores if (vad_fresh or asr_fresh) else ambient_scores,
+            events=events,
+        )
