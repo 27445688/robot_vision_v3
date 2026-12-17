@@ -39,7 +39,7 @@
   },
   "semantic_vlm": {
     "provider": "llama_cpp",
-    "base_url": "http://127.0.0.1:30000/v1",
+    "base_url": "http://127.0.0.1:8888/v1",
     "model": "Qwen4-35B-A3B",
     "api_key_env": "VLM_API_KEY",
     "timeout_s": 6.0,

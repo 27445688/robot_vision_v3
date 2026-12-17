@@ -42,7 +42,7 @@ C:\llama.cpp\llama-server.exe ^
   -m C:\models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ^
   --ple C:\models\Qwen4-35B-A3B-GGUF\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file ^
   --mmproj C:\models\Qwen4-35B-A3B-GGUF\mmproj-BF16.gguf ^
-  --alias Qwen4-35B-A3B --host 127.0.0.1 --port 30000 ^
+  --alias Qwen4-35B-A3B --host 0.0.0.0 --port 8888 ^
   -ngl 999 -ot per_layer_token_embd=CPU --load-mode none --lazy-mode off -t 8 ^
   -fa on --jinja --no-reasoning-preserve --reasoning auto ^
   --kv-unified --kv-unified-per-slot 4096 -c 32768 -np 16 --cont-batching -sps 0.1 ^
@@ -109,5 +109,5 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
 
 1. **Set-of-Mark `【1】` 绑定率实测为 65%–75%**：在用户以第一人称提问（如“你看我手里杯子”）时，模型会自然回复“你手里的杯子…”而非“【1】手里的杯子…”，且偶发在 `scene_summary` 中输出无括号的裸 `P1`/`P2`（当前 `marks.py` 正则仅匹配 `【1】`/`[P1]`）。建议后续微调 `SYSTEM_PROMPT_V3` 要求紧凑单行 JSON（可再砍 20–25% 输出 token 与延迟）并评估是否放宽 `scene_summary` 的 `P1` 替换。
 2. **输出长度控制**：当前格式化 JSON 含缩进换行约 95–115 tokens，若在 Prompt 要求「单行紧凑 JSON、answer≤30字」可将输出压至 55–70 tokens，端到端耗时可再降 ~30–35%。
-3. **多项目复用安全**：当前默认监听 `127.0.0.1:30000`；若对外网/局域网暴露（`HOST=0.0.0.0`），请务必同时设置 `API_KEY` 并配合 Windows 防火墙白名单。
+3. **多项目复用安全**：当前已按需求监听 `0.0.0.0:8888`（公网地址 `http://117.50.160.124:8888/v1`，无鉴权）；建议在云厂商安全组中限制允许访问的来源 IP 白名单，或后续按需通过 `set API_KEY=...` 开启 Bearer Token 鉴权。
 4. **Windows 服务器重装评估**：当前 KVM 虚拟机未开启嵌套虚拟化（无法用 WSL2 跑 SGLang/vLLM）；若二期机器人规模超过 20 台，建议申请原生 Ubuntu 24.04 RTX 5090 镜像或独立一台 Linux 视觉慢层卡。

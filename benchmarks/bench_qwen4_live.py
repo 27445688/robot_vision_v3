@@ -506,7 +506,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Live multi-robot VLM concurrency benchmark for RTX 5090")
-    p.add_argument("--base-url", default="http://127.0.0.1:30000/v1")
+    p.add_argument("--base-url", default="http://127.0.0.1:8888/v1")
     p.add_argument("--model", default="Qwen4-35B-A3B")
     p.add_argument("--image", default="benchmarks/assets/desktop_two_people.jpg")
     p.add_argument("--concurrencies", default="1,4,8,16")
