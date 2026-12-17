@@ -124,3 +124,38 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
 2. **输出长度控制**：当前格式化 JSON 含缩进换行约 95–115 tokens，若在 Prompt 要求「单行紧凑 JSON、answer≤30字」可将输出压至 55–70 tokens，端到端耗时可再降 ~30–35%。
 3. **多项目复用安全**：当前已按需求监听 `0.0.0.0:8888`（公网地址 `http://117.50.160.124:8888/v1`，无鉴权）；建议在云厂商安全组中限制允许访问的来源 IP 白名单，或后续按需通过 `set API_KEY=...` 开启 Bearer Token 鉴权。
 4. **Windows 服务器重装评估**：当前 KVM 虚拟机未开启嵌套虚拟化（无法用 WSL2 跑 SGLang/vLLM）；若二期机器人规模超过 20 台，建议申请原生 Ubuntu 24.04 RTX 5090 镜像或独立一台 Linux 视觉慢层卡。
+
+---
+
+## 6. 快层 6 引擎原生 TensorRT 11.5 编译与快慢双层单卡混部实测
+
+### 6.1 快层 GPU 引擎构建清单（`C:\models\fast_layer\`，原生 TensorRT 11.5.0.63 + CUDA 13.1）
+
+构建脚本：`scripts/build_trt_engines.py`；运行时：`vision_v3/inference/trt_runtime.py` + `vision_v3/inference/gpu_backends.py`；全 GPU 混部配置：`config/server.5090_full_gpu.json`。
+
+| 分支 | 模型 | 引擎文件（Blackwell SM120） | 引擎体积 | Batch Profile | 单模块实测耗时 |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **Branch 1 (DetPose)** | RF-DETR Small (COCO-91) | `rf_detr_small_fp16.engine` | 117.54 MB | static `b=1` (`512×512`) | `13.72 ms` / 4 帧（`3.43 ms/f`） |
+| **Branch 1 (DetPose)** | RTMW-L 133 WholeBody | `rtmw_l_133_fp16.engine` | 231.33 MB | dynamic `b=1..16` (`384×288`) | `11.01 ms` / 8 人（`1.38 ms/人`） |
+| **Branch 3 (FaceReID)** | InsightFace SCRFD-10G | `scrfd_10g_fp16.engine` | 17.32 MB | static `b=1` (`640×640`) | ~`10 ms` / 4 帧（SIMD 后） |
+| **Branch 3 (FaceReID)** | ArcFace W600K-R50 | `arcface_w600k_r50_fp16.engine` | 174.85 MB | dynamic `b=1..16` (`112×112`) | `3.48 ms` / 8 脸（`0.44 ms/脸`） |
+| **Branch 3 (FaceReID)** | OSNet-AIN x1.0 | `osnet_ain_x1_0_fp16.engine` | 9.74 MB | dynamic `b=1..16` (`256×128`) | `1.97–3.42 ms` / 8 人 |
+| **Branch 2 (Stereo)** | NVIDIA Fast-FoundationStereo | `fast_foundation_stereo_480x256_fp16.engine` | 79.22 MB | dynamic `b=1..4` (`256×480`) | `53.53 ms` / 4 对（`13.38 ms/对`） |
+
+### 6.2 快慢双层单卡混部压测结果（`benchmarks/results/bench_colocated_5090.json`）
+
+同卡同时运行：**6 个原生 TensorRT 11.5 快层引擎 + 常驻 16 槽 `Qwen4-35B-A3B`（Mode A，`0.0.0.0:8888`）**。
+- **混部显存账本**：`Qwen4` 单独 `23,355 MiB` → 加载全部 6 个快层 TRT 引擎后 **`29,006 MiB`（快层净占 `+5,651 MiB`）** → 10 机满压峰值 **`29,063 / 32,607 MiB`（仍余 `3,544 MiB` 零 OOM）**；若慢层切 `mode_b`，单卡可留出 **> 5.0 GiB** 余量。
+- **感知精度实测**：每帧稳定检出 `2.0` 人、`6` 类桌面物体（`book / cell phone / cup / dining table / laptop / potted plant`）、`ArcFace` 精准识别注册人名 `张三 / 李四`、`Fast-FoundationStereo` 实测双目 3D 距离 **`2.038 m`**（理论真值 `2.015 m`，误差 `2.3 cm`）。
+
+| 并发机器人数 | 快层聚合 FPS（单机 FPS） | 快层 GPU 推理 P50 / P95 (ms) | 并发 Qwen4 成功率 / QPS | 并发 Qwen4 E2E P50 / P95 (ms) | Qwen4 姓名绑定率 | 混部 VRAM 峰值 / 剩余 (MiB) | GPU 利用率均值 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4 台** | **20.3**（5.1/台） | 89.2 / 149.7 | 4/4（0.84 QPS） | 1,427 / 1,632 | **100.0%** | 29,036 / **3,571** | 55.1% |
+| **8 台** | **24.0**（3.0/台） | 157.8 / 262.4 | 8/8（1.00 QPS） | 2,057 / 2,325 | **100.0%** | 29,054 / **3,553** | 55.0% |
+| **10 台** | **26.1**（2.6/台） | 186.7 / 362.7 | 10/10（1.09 QPS） | 1,647 / 2,356 | **100.0%** | 29,063 / **3,544** | 62.1% |
+
+### 6.3 下一轮快层吞吐提升方向（从 26 FPS 冲刺 100–150+ FPS）
+1. **已识别人物跳过逐帧 FaceReID**：当前每帧 100% 跑 `SCRFD+ArcFace+OSNet`，若对已锁定身份的 Track 改为每 5–10 帧复核（新入画/未知人即时跑），可削减 80% FaceReID 开销。
+2. **强类型 FP16 ONNX 编译 TensorRT 11**：TensorRT 11 移除了旧版弱类型 `BuilderFlag.FP16`，当前 6 个引擎实际以 TF32/FP32 权重编译（总占 `+5.65 GiB`）；先将 ONNX 转为强类型 FP16 再编译，预计可将快层显存再降 ~45%（至 `~3.0 GiB`）、推理提速 1.6–2.0×。
+3. **重导出动态 Batch `RF-DETR` 与 `SCRFD`**：将上游静态 `batch=1` 改为动态 `batch=1..16`，消除逐帧分块串行调用开销。
+

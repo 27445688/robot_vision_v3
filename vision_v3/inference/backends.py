@@ -371,69 +371,115 @@ class SGBMStereoBackend:
         return outputs
 
 
-# ==================== Production TensorRT Backend Stubs ====================
+# ==================== Production TensorRT / ONNX-GPU Backends ====================
 
 
 class TensorRTDetPoseBackend:
-    """Production TensorRT 10 engine wrapper for RF-DETR/YOLO26 + RTMW-133."""
+    """Production TensorRT 10/11 & ONNX-GPU wrapper for RF-DETR/RT-DETR + RTMW-133."""
 
-    def __init__(self, detector_engine: str, pose_engine: str, *, detector_kind: str = "rf_detr") -> None:
+    def __init__(
+        self,
+        detector_engine: str,
+        pose_engine: str,
+        *,
+        detector_kind: str = "rf_detr",
+        backend: str = "tensorrt",
+    ) -> None:
+        from vision_v3.inference.gpu_backends import GpuDetPoseBackend
+
         self.detector_engine = detector_engine
         self.pose_engine = pose_engine
         self.detector_kind = detector_kind
-        self._loaded = False
+        self.backend = backend
+        self._impl = GpuDetPoseBackend(
+            detector_engine,
+            pose_engine,
+            backend=backend,
+            detector_kind=detector_kind,
+        )
 
     def load(self) -> "TensorRTDetPoseBackend":
-        try:
-            import tensorrt as trt  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError(
-                "TensorRT backend requires NVIDIA TensorRT 10+ on a CUDA host; "
-                "use backend='fake' on CPU dev machines."
-            ) from exc
-        self._loaded = True
+        self._impl.load()
         return self
 
+    def close(self) -> None:
+        self._impl.close()
+
     def infer_batch(self, images_bgr: list[np.ndarray], bucket_size: int) -> list[DetPoseRawOutput]:
-        if not self._loaded:
-            self.load()
-        raise NotImplementedError(
-            f"Deploy compiled TensorRT engines ({self.detector_engine}, {self.pose_engine}) "
-            "on target RTX 4090 host before calling infer_batch."
-        )
+        return self._impl.infer_batch(images_bgr, bucket_size)
 
 
 class TensorRTFaceReIDBackend:
     """Production TensorRT/ONNX-GPU wrapper for InsightFace (SCRFD+ArcFace) + OSNet ReID."""
 
-    def __init__(self, detector_engine: str, recog_engine: str, reid_engine: str) -> None:
+    def __init__(
+        self,
+        detector_engine: str,
+        recog_engine: str,
+        reid_engine: str,
+        *,
+        backend: str = "tensorrt",
+    ) -> None:
+        from vision_v3.inference.gpu_backends import GpuFaceReIDBackend
+
         self.detector_engine = detector_engine
         self.recog_engine = recog_engine
         self.reid_engine = reid_engine
+        self.backend = backend
+        self._impl = GpuFaceReIDBackend(
+            detector_engine,
+            recog_engine,
+            reid_engine,
+            backend=backend,
+        )
+
+    def load(self) -> "TensorRTFaceReIDBackend":
+        self._impl.load()
+        return self
+
+    def close(self) -> None:
+        self._impl.close()
 
     def weights_signature(self) -> dict[str, Any]:
-        return {
-            "backend": "tensorrt_arcface",
-            "recog_engine": self.recog_engine,
-            "reid_engine": self.reid_engine,
-        }
+        return self._impl.weights_signature()
 
     def embed_crop(self, face_bgr: np.ndarray) -> np.ndarray | None:
-        raise NotImplementedError("Requires compiled ArcFace TensorRT engine on CUDA host.")
+        return self._impl.embed_crop(face_bgr)
 
     def infer_batch(self, items: list[FaceReIDInput], bucket_size: int) -> list[FaceReIDRawOutput]:
-        raise NotImplementedError("Requires compiled SCRFD/ArcFace/OSNet TensorRT engines on CUDA host.")
+        return self._impl.infer_batch(items, bucket_size)
 
 
 class TensorRTStereoBackend:
-    """Production TensorRT 10 wrapper for Fast-FoundationStereo FP16."""
+    """Production TensorRT/ONNX-GPU wrapper for NVIDIA Fast-FoundationStereo."""
 
-    def __init__(self, engine_path: str, *, input_width: int = 480, input_height: int = 270) -> None:
+    def __init__(
+        self,
+        engine_path: str,
+        *,
+        input_width: int = 480,
+        input_height: int = 256,
+        backend: str = "tensorrt",
+    ) -> None:
+        from vision_v3.inference.gpu_backends import GpuStereoDepthBackend
+
         self.engine_path = engine_path
         self.input_width = input_width
         self.input_height = input_height
+        self.backend = backend
+        self._impl = GpuStereoDepthBackend(
+            engine_path,
+            backend=backend,
+            input_width=input_width,
+            input_height=input_height,
+        )
+
+    def load(self) -> "TensorRTStereoBackend":
+        self._impl.load()
+        return self
+
+    def close(self) -> None:
+        self._impl.close()
 
     def infer_batch(self, items: list[StereoDepthInput], bucket_size: int) -> list[StereoDepthRawOutput]:
-        raise NotImplementedError(
-            f"Requires compiled Fast-FoundationStereo TensorRT engine ({self.engine_path}) on CUDA host."
-        )
+        return self._impl.infer_batch(items, bucket_size)

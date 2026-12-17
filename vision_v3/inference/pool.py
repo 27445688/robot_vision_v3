@@ -141,6 +141,10 @@ class SharedGpuInferencePool:
         self.det_pose_batcher.close()
         self.face_reid_batcher.close()
         self.stereo_batcher.close()
+        for backend in (self.det_pose_backend, self.face_reid_backend, self.stereo_backend):
+            closer = getattr(backend, "close", None)
+            if callable(closer):
+                closer()
 
 
 def _build_det_pose_backend(cfg: GpuPoolConfig) -> DetPoseBatchBackend:
@@ -150,6 +154,7 @@ def _build_det_pose_backend(cfg: GpuPoolConfig) -> DetPoseBatchBackend:
         cfg.det_pose.detector_model,
         cfg.det_pose.pose_model,
         detector_kind=cfg.det_pose.detector_kind,
+        backend=cfg.det_pose.backend,
     )
 
 
@@ -160,6 +165,7 @@ def _build_face_reid_backend(cfg: GpuPoolConfig) -> FaceReIDBatchBackend:
         cfg.face_reid.face_detector_model,
         cfg.face_reid.face_recog_model,
         cfg.face_reid.reid_model,
+        backend=cfg.face_reid.backend,
     )
 
 
@@ -172,4 +178,5 @@ def _build_stereo_backend(cfg: GpuPoolConfig) -> StereoDepthBatchBackend:
         cfg.stereo_depth.model,
         input_width=cfg.stereo_depth.input_width,
         input_height=cfg.stereo_depth.input_height,
+        backend=cfg.stereo_depth.backend,
     )
