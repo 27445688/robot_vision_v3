@@ -1,0 +1,224 @@
+{
+  "timestamp": "2026-12-17 17:56:26",
+  "base_url": "http://127.0.0.1:8888/v1",
+  "model": "Qwen4-35B-A3B",
+  "stream": true,
+  "unique_frames": true,
+  "response_format_json": true,
+  "max_tokens": 160,
+  "image_path": "benchmarks/assets/desktop_two_people.jpg",
+  "marked_preview_path": "benchmarks\\results\\marked_input_768px.jpg",
+  "health_check": {
+    "ok": true,
+    "base_url": "http://127.0.0.1:8888/v1",
+    "model": "Qwen4-35B-A3B",
+    "available_models": [
+      "Qwen4-35B-A3B"
+    ],
+    "model_matched": true,
+    "transport": "httpx",
+    "latency_ms": 106.245,
+    "error": null
+  },
+  "levels": [
+    {
+      "concurrency": 1,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "elapsed_s": 4.421,
+      "aggregate_qps": 1.81,
+      "ttft_ms": {
+        "p50": 226.61,
+        "p95": 234.81,
+        "p99": 234.81,
+        "avg": 227.79
+      },
+      "e2e_ms": {
+        "p50": 554.44,
+        "p95": 573.08,
+        "p99": 573.08,
+        "avg": 551.96
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 150.1
+      },
+      "resources": {
+        "samples": 23,
+        "vram_peak_mib": 23347.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9260.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 64.8,
+        "gpu_util_max_pct": 86.0,
+        "power_max_w": 249.2,
+        "ram_used_peak_gib": 30.56,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 65.43
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 4,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "elapsed_s": 3.081,
+      "aggregate_qps": 2.6,
+      "ttft_ms": {
+        "p50": 524.67,
+        "p95": 867.8,
+        "p99": 867.8,
+        "avg": 655.51
+      },
+      "e2e_ms": {
+        "p50": 1416.02,
+        "p95": 1962.12,
+        "p99": 1962.12,
+        "avg": 1490.33
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 150.6
+      },
+      "resources": {
+        "samples": 16,
+        "vram_peak_mib": 23347.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9260.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 50.6,
+        "gpu_util_max_pct": 73.0,
+        "power_max_w": 253.1,
+        "ram_used_peak_gib": 31.08,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 64.91
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 6,
+      "total_requests": 12,
+      "succeeded": 12,
+      "failed": 0,
+      "elapsed_s": 3.748,
+      "aggregate_qps": 3.2,
+      "ttft_ms": {
+        "p50": 1088.64,
+        "p95": 1131.19,
+        "p99": 1131.19,
+        "avg": 1011.02
+      },
+      "e2e_ms": {
+        "p50": 1832.38,
+        "p95": 2111.51,
+        "p99": 2111.51,
+        "avg": 1838.31
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 150.2
+      },
+      "resources": {
+        "samples": 20,
+        "vram_peak_mib": 23348.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9259.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 51.0,
+        "gpu_util_max_pct": 78.0,
+        "power_max_w": 288.8,
+        "ram_used_peak_gib": 31.61,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 64.39
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 8,
+      "total_requests": 16,
+      "succeeded": 16,
+      "failed": 0,
+      "elapsed_s": 4.91,
+      "aggregate_qps": 3.26,
+      "ttft_ms": {
+        "p50": 818.57,
+        "p95": 1465.52,
+        "p99": 1465.52,
+        "avg": 1012.28
+      },
+      "e2e_ms": {
+        "p50": 2344.29,
+        "p95": 3477.59,
+        "p99": 3477.59,
+        "avg": 2397.13
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 150.6
+      },
+      "resources": {
+        "samples": 26,
+        "vram_peak_mib": 23356.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9251.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 45.2,
+        "gpu_util_max_pct": 76.0,
+        "power_max_w": 300.6,
+        "ram_used_peak_gib": 32.71,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 63.28
+      },
+      "errors": []
+    }
+  ],
+  "sample_outputs": [
+    {
+      "scenario": "asr_cup",
+      "ttft_ms": 234.815,
+      "latency_ms": 553.127,
+      "bound_answer": "（张三）你手里的杯子是蓝灰色的，很简约好看！",
+      "raw_json": "{\"semantic_answer\":\"【1】你手里的杯子是蓝灰色的，很简约好看！\",\"scene_summary\":\"【1】和【2】坐在书桌前，【1】挥手打招呼\",\"emotion\":\"happy\",\"person_emotions\":{\"P1\":\"happy\",\"P2\":\"neutral\"}}"
+    },
+    {
+      "scenario": "wave_greet",
+      "ttft_ms": 221.773,
+      "latency_ms": 528.816,
+      "bound_answer": "（张三）正在热情地向你挥手打招呼，笑容灿烂",
+      "raw_json": "{\"semantic_answer\":\"【1】正在热情地向你挥手打招呼，笑容灿烂\",\"scene_summary\":\"【1】和【2】坐在书桌前，【1】挥手打招呼\",\"emotion\":\"happy\",\"person_emotions\":{\"P1\":\"happy\",\"P2\":\"neutral\"}}"
+    },
+    {
+      "scenario": "expr_shift",
+      "ttft_ms": 226.61,
+      "latency_ms": 573.082,
+      "bound_answer": "（张三）笑容满面挥手打招呼，（李四）托腮微笑注视，状态放松",
+      "raw_json": "{\"semantic_answer\":\"【1】笑容满面挥手打招呼，【2】托腮微笑注视，状态放松\",\"scene_summary\":\"明亮室内书桌前，【1】挥手微笑，【2】安静端坐\",\"emotion\":\"happy\",\"person_emotions\":{\"P1\":\"happy\",\"P2\":\"neutral\"}}"
+    }
+  ]
+}

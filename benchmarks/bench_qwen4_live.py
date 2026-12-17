@@ -214,27 +214,27 @@ SCENARIO_PROMPTS = [
         "画面人物编号：P1(画面左边,0.90米,正看机器人，正在挥手打招呼，手持:cup)；P2(画面右边,1.45米,正看机器人)\n"
         "当前锁定的说话人：P1（由声源定位与唇动联合确认）\n"
         "用户刚才说：你看看我手里拿的这个杯子是什么颜色的，好看吗？\n"
-        "请结合以上信息输出严格 JSON。",
+        "请输出单行紧凑 JSON。",
     ),
     (
         "wave_greet",
         "画面人物编号：P1(画面左边,0.90米,正看机器人，正在挥手打招呼)；P2(画面右边,1.45米,正看机器人)\n"
         "刚刚发生的3D变化事件：person_wave_greeting(P1)\n"
-        "请结合以上信息输出严格 JSON。",
+        "请输出单行紧凑 JSON。",
     ),
     (
         "expr_shift",
         "画面人物编号：P1(画面左边,0.90米,正看机器人，面部线索:smile_increase)；P2(画面右边,1.45米,正看机器人，面部线索:thoughtful)\n"
         "大脑定向提问：请分析画面中每位人物当前的表情与状态。\n"
         "刚刚发生的3D变化事件：facial_cue_shift(P1,P2)\n"
-        "请结合以上信息输出严格 JSON。",
+        "请输出单行紧凑 JSON。",
     ),
     (
         "multi_asr",
         "画面人物编号：P1(画面左边,0.90米,正看机器人)；P2(画面右边,1.45米,正看机器人)\n"
         "当前锁定的说话人：P2（由声源定位与唇动联合确认）\n"
         "用户刚才说：我们两个人现在谁在挥手，谁看起来更专注？\n"
-        "请结合以上信息输出严格 JSON。",
+        "请输出单行紧凑 JSON。",
     ),
 ]
 
@@ -455,6 +455,10 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "person_emotions_complete_rate": round(
                         sum(o.person_emotions_complete for o in ok_items) / max(n, 1), 4
                     ),
+                    "single_line_json_rate": round(
+                        sum(("\n" not in o.raw_text.strip()) for o in ok_items) / max(n, 1), 4
+                    ),
+                    "avg_output_chars": round(sum(len(o.raw_text.strip()) for o in ok_items) / max(n_ok, 1), 1),
                 },
                 "resources": res_stats,
                 "errors": [o.error for o in outcomes if o.error][:5],
@@ -512,7 +516,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--concurrencies", default="1,4,8,16")
     p.add_argument("--requests-per-level", type=int, default=0)
     p.add_argument("--warmup", type=int, default=2)
-    p.add_argument("--max-tokens", type=int, default=192)
+    p.add_argument("--max-tokens", type=int, default=160)
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--no-stream", dest="stream", action="store_false", default=True)
     p.add_argument("--same-frame", dest="unique_frames", action="store_false", default=True)
