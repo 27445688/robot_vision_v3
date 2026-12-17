@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import Callable
 
 from vision_v3.config import GpuPoolConfig, StereoCameraProfile
 from vision_v3.core.types import StereoFrame
@@ -104,6 +105,7 @@ class SharedGpuInferencePool:
         stereo_profile: StereoCameraProfile,
         *,
         run_stereo: bool = True,
+        should_run_face_reid: Callable[[DetPoseRawOutput], bool] | None = None,
     ) -> FastPassOutput:
         """Run DetPose and StereoDepth in parallel threads, then FaceReID for detected people."""
         det_task = asyncio.create_task(self.det_pose_batcher.submit(frame.left_bgr))
@@ -123,7 +125,7 @@ class SharedGpuInferencePool:
         det_res = await det_task
         person_boxes = [p.box for p in det_res.value.people[: self.config.det_pose.max_people_per_frame]]
         face_res: BatchResult[FaceReIDRawOutput] | None = None
-        if person_boxes:
+        if person_boxes and (should_run_face_reid is None or should_run_face_reid(det_res.value)):
             face_res = await self.face_reid_batcher.submit(
                 FaceReIDInput(image_bgr=frame.left_bgr, person_boxes=person_boxes)
             )

@@ -145,8 +145,14 @@ async def _run_level(
     if asr_tasks:
         await asyncio.gather(*asr_tasks)
     elapsed_s = time.perf_counter() - t_wall0
+    face_reid_runs = 0
+    face_reid_skips = 0
     for i in range(num_robots):
-        mgr.remove(f"l{num_robots}_robot_{i:02d}")
+        rid = f"l{num_robots}_robot_{i:02d}"
+        snap = mgr.get_or_create(rid).state_snapshot()
+        face_reid_runs += int(snap.get("face_reid_runs", 0))
+        face_reid_skips += int(snap.get("face_reid_skips", 0))
+        mgr.remove(rid)
     res = mon.stop()
 
     total_frames = num_robots * frames_per_robot
@@ -170,6 +176,9 @@ async def _run_level(
             },
             "avg_people_detected": round(sum(people_counts) / max(len(people_counts), 1), 2),
             "identified_person_hits": identified_hits,
+            "face_reid_runs": face_reid_runs,
+            "face_reid_skips": face_reid_skips,
+            "face_reid_skip_rate": round(face_reid_skips / max(face_reid_runs + face_reid_skips, 1), 4),
             "stereo_depth_median_m": round(float(np.median(depth_samples)), 3) if depth_samples else None,
             "detected_objects": sorted(detected_objects),
             "pool_stats": mgr.gpu_pool.stats(),
@@ -259,6 +268,7 @@ async def run_colocated_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 print(
                     f"[robots={n_rob:2d}] FastFPS={fl['aggregate_fps']:5.1f} ({fl['per_robot_fps']:.1f}/robot) "
                     f"FastInfer(p50/p95)={fl['gpu_infer_ms']['p50']}/{fl['gpu_infer_ms']['p95']}ms "
+                    f"FaceSkip={fl['face_reid_skip_rate']*100:.0f}% "
                     f"People={fl['avg_people_detected']} Depth={fl['stereo_depth_median_m']}m "
                     f"Qwen4={sl['succeeded']}/{sl['requests']} ({sl['effective_qps']} QPS, E2E p50/p95={sl['e2e_ms']['p50']}/{sl['e2e_ms']['p95']}ms, Bind={sl['local_name_bind_rate']*100:.0f}%) "
                     f"VRAM_peak={rs['vram_peak_mib']:.0f}MiB (free={rs['vram_free_min_mib']:.0f}MiB) GPU_avg={rs['gpu_util_avg_pct']}%",

@@ -127,35 +127,52 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
 
 ---
 
-## 6. 快层 6 引擎原生 TensorRT 11.5 编译与快慢双层单卡混部实测
+## 6. 快层 6 引擎原生 TensorRT 11.5（强类型 FP16 + 动态 Batch）与快慢双层单卡混部实测
 
-### 6.1 快层 GPU 引擎构建清单（`C:\models\fast_layer\`，原生 TensorRT 11.5.0.63 + CUDA 13.1）
+### 6.1 模型目录分层与 6 引擎构建清单（原生 TensorRT 11.5.0.63 + CUDA 13.1）
 
-构建脚本：`scripts/build_trt_engines.py`；运行时：`vision_v3/inference/trt_runtime.py` + `vision_v3/inference/gpu_backends.py`；全 GPU 混部配置：`config/server.5090_full_gpu.json`。
+- **目录分层规范**：
+  - 项目绑定快层模型统一置于项目目录 **`C:\robot_vision_v3\models\`**（`.gitignore` 已忽略，配置全部采用相对路径 `models/...`）；
+  - 非项目绑定的共享多项目大模型保留于根目录 **`C:\models\Qwen4-35B-A3B-GGUF\`** 与 **`C:\models\Qwen3.5-9B-GGUF\`**。
+- **构建脚本**：`scripts/build_trt_engines.py`（自动执行 SCRFD 动态 Batch 图改造 + `onnxconverter_common` 安全算子白名单 + 混合 FP16/FP32 边自动修复 + TensorRT 11.5 `STRONGLY_TYPED` 编译）。
+- **运行时与配置**：`vision_v3/inference/trt_runtime.py`、`vision_v3/inference/gpu_backends.py`、`config/server.5090_full_gpu.json`。
 
-| 分支 | 模型 | 引擎文件（Blackwell SM120） | 引擎体积 | Batch Profile | 单模块实测耗时 |
-| :--- | :--- | :--- | :---: | :---: | :---: |
-| **Branch 1 (DetPose)** | RF-DETR Small (COCO-91) | `rf_detr_small_fp16.engine` | 117.54 MB | static `b=1` (`512×512`) | `13.72 ms` / 4 帧（`3.43 ms/f`） |
-| **Branch 1 (DetPose)** | RTMW-L 133 WholeBody | `rtmw_l_133_fp16.engine` | 231.33 MB | dynamic `b=1..16` (`384×288`) | `11.01 ms` / 8 人（`1.38 ms/人`） |
-| **Branch 3 (FaceReID)** | InsightFace SCRFD-10G | `scrfd_10g_fp16.engine` | 17.32 MB | static `b=1` (`640×640`) | ~`10 ms` / 4 帧（SIMD 后） |
-| **Branch 3 (FaceReID)** | ArcFace W600K-R50 | `arcface_w600k_r50_fp16.engine` | 174.85 MB | dynamic `b=1..16` (`112×112`) | `3.48 ms` / 8 脸（`0.44 ms/脸`） |
-| **Branch 3 (FaceReID)** | OSNet-AIN x1.0 | `osnet_ain_x1_0_fp16.engine` | 9.74 MB | dynamic `b=1..16` (`256×128`) | `1.97–3.42 ms` / 8 人 |
-| **Branch 2 (Stereo)** | NVIDIA Fast-FoundationStereo | `fast_foundation_stereo_480x256_fp16.engine` | 79.22 MB | dynamic `b=1..4` (`256×480`) | `53.53 ms` / 4 对（`13.38 ms/对`） |
+| 分支 | 模型 | 引擎文件（`models/`，SM120 真 FP16） | 体积变化（TF32 → 真 FP16） | Batch Profile | 单模块实测耗时（优化前 → 优化后） | 精度校核（相对 FP32） |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| **Branch 1 (DetPose)** | RF-DETR Small (COCO-91) | `rf_detr_small_fp16.engine` | `117.54 → 66.37 MB` (**-43.5%**) | dynamic **`b=1..16`** (`512×512`) | `b=4`: `13.72 → 4.63 ms`（**2.96×**）；`b=8`: **`6.72 ms` (`0.84 ms/帧`)** | 人物 `0.973/0.967` + 6 类物体与 FP32 一致 |
+| **Branch 1 (DetPose)** | RTMW-L 133 WholeBody | `rtmw_l_133_fp16.engine` | `231.33 → 117.24 MB` (**-49.3%**) | dynamic `b=1..16` (`384×288`) | `b=8`: `11.01 → 6.33 ms`（**1.74×**，**`0.79 ms/人`**） | 133 关键点 MAE **`0.03 / 0.06 px`** |
+| **Branch 3 (FaceReID)** | InsightFace SCRFD-10G | `scrfd_10g_fp16.engine` | `17.32 → 9.11 MB` (**-47.4%**) | dynamic **`b=1..16`** (`640×640`) | `b=4`: `~10 → 4.24 ms`（**2.4×**）；`b=8`: **`1.00 ms/帧`** | `batch=4` 与 4×`batch=1` 误差 `0.00e+00` |
+| **Branch 3 (FaceReID)** | ArcFace W600K-R50 | `arcface_w600k_r50_fp16.engine` | `174.85 → 91.13 MB` (**-47.9%**) | dynamic `b=1..16` (`112×112`) | `b=8`: `3.48 → 1.66 ms`（**2.10×**，**`0.21 ms/脸`**） | 余弦相似度 **`0.999984`** |
+| **Branch 3 (FaceReID)** | OSNet-AIN x1.0 | `osnet_ain_x1_0_fp16.engine` | `9.74 → 5.55 MB` (**-43.0%**) | dynamic `b=1..16` (`256×128`) | `b=8`: `3.42 → 1.92 ms`（**1.78×**，**`0.24 ms/人`**） | 余弦相似度 **`0.999979`** |
+| **Branch 2 (Stereo)** | NVIDIA Fast-FoundationStereo | `fast_foundation_stereo_480x256_fp16.engine` | `79.22 → 53.08 MB` (**-33.0%**) | dynamic `b=1..4` (`256×480`) | `b=4`: `53.53 → 45.63 ms`（**1.17×**，`11.41 ms/对`） | `onnxslim` 折叠 `22,792→8,634` 节点，视差 **`19.98 px`**（真值 `20.00 px`） |
+| **合计 / 预处理** | 6 引擎总磁盘 / `DetPose(b=8, 16人)` 端到端 | `models/*_fp16.engine` | `630.00 → 342.48 MB` (**-45.6%**) | 全动态 Batch | 多线程 256-LUT 预处理后 `DetPose(b=8)` 从 `68.9 → 38.8 ms`（**`206.0 FPS`**） | 零精度退化 |
 
-### 6.2 快慢双层单卡混部压测结果（`benchmarks/results/bench_colocated_5090.json`）
+### 6.2 快慢双层单卡混部优化前后对比（`bench_colocated_5090.json` → `bench_colocated_5090_v2.json`）
 
-同卡同时运行：**6 个原生 TensorRT 11.5 快层引擎 + 常驻 16 槽 `Qwen4-35B-A3B`（Mode A，`0.0.0.0:8888`）**。
-- **混部显存账本**：`Qwen4` 单独 `23,355 MiB` → 加载全部 6 个快层 TRT 引擎后 **`29,006 MiB`（快层净占 `+5,651 MiB`）** → 10 机满压峰值 **`29,063 / 32,607 MiB`（仍余 `3,544 MiB` 零 OOM）**；若慢层切 `mode_b`，单卡可留出 **> 5.0 GiB** 余量。
-- **感知精度实测**：每帧稳定检出 `2.0` 人、`6` 类桌面物体（`book / cell phone / cup / dining table / laptop / potted plant`）、`ArcFace` 精准识别注册人名 `张三 / 李四`、`Fast-FoundationStereo` 实测双目 3D 距离 **`2.038 m`**（理论真值 `2.015 m`，误差 `2.3 cm`）。
+已落地 5 项快层优化：
+1. **已识别人物跳过逐帧 FaceReID**（`FaceReIDPoolConfig.identified_refresh_ms=1000`，新人入画/拥挤重叠/周期刷新即时唤醒，稳态 FaceReID 跳帧率 **`90%–92%`**）；
+2. **全 6 引擎 TensorRT 11.5 `STRONGLY_TYPED` 真 FP16 重编译**（快层净显存由 `+5,651 MiB` 降至 **`+4,663 MiB`（净省 `988 MiB`）**，单卡剩余显存由 `3.5 GiB` 提升至 **`4.46 GiB`**）；
+3. **动态 Batch `RF-DETR`（`b=1..16`）与 `SCRFD`（`b=1..16`）**（消除静态 `b=1` 分块串行）；
+4. **快慢层与双目异步非阻塞解耦**（`async_stereo=true`、`target_hz=4.0`、`async_frame_semantic=true`，首帧同步出 3D 深度，稳态消除慢层/双目对快层帧循环的阻塞，10 机 `frame_e2e P99` 从 `3,120 ms` 降至 `386 ms`）；
+5. **多线程 256 项 `float32` LUT 预处理**（消除单线程 NumPy 归一化瓶颈，`DetPose(b=8)` 从 `68.9 ms` 降至 `38.8 ms`）。
 
-| 并发机器人数 | 快层聚合 FPS（单机 FPS） | 快层 GPU 推理 P50 / P95 (ms) | 并发 Qwen4 成功率 / QPS | 并发 Qwen4 E2E P50 / P95 (ms) | Qwen4 姓名绑定率 | 混部 VRAM 峰值 / 剩余 (MiB) | GPU 利用率均值 |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **4 台** | **20.3**（5.1/台） | 89.2 / 149.7 | 4/4（0.84 QPS） | 1,427 / 1,632 | **100.0%** | 29,036 / **3,571** | 55.1% |
-| **8 台** | **24.0**（3.0/台） | 157.8 / 262.4 | 8/8（1.00 QPS） | 2,057 / 2,325 | **100.0%** | 29,054 / **3,553** | 55.0% |
-| **10 台** | **26.1**（2.6/台） | 186.7 / 362.7 | 10/10（1.09 QPS） | 1,647 / 2,356 | **100.0%** | 29,063 / **3,544** | 62.1% |
+同卡同时运行：**6 个真 FP16 TensorRT 11.5 快层引擎 + 常驻 16 槽 `Qwen4-35B-A3B`（Mode A，`0.0.0.0:8888`）**。
+- **混部显存账本**：`Qwen4` 单独 `23,349 MiB` → 加载 6 个真 FP16 快层引擎后 **`28,012 MiB`（快层净占 `+4,663 MiB`，相比优化前省 `988 MiB`）** → 10 机满压峰值 **`28,146 / 32,607 MiB`（剩余 `4,461 MiB` 零 OOM）**；
+- **感知精度实测**：每帧稳定检出 `2.0` 人、`6` 类桌面物体（`book / cell phone / cup / dining table / laptop / potted plant`）、`ArcFace` 精准识别 `张三 / 李四`、`Fast-FoundationStereo` 实测双目 3D 距离 **`2.038 m`**（理论真值 `2.015 m`，误差 `2.3 cm`）。
 
-### 6.3 下一轮快层吞吐提升方向（从 26 FPS 冲刺 100–150+ FPS）
-1. **已识别人物跳过逐帧 FaceReID**：当前每帧 100% 跑 `SCRFD+ArcFace+OSNet`，若对已锁定身份的 Track 改为每 5–10 帧复核（新入画/未知人即时跑），可削减 80% FaceReID 开销。
-2. **强类型 FP16 ONNX 编译 TensorRT 11**：TensorRT 11 移除了旧版弱类型 `BuilderFlag.FP16`，当前 6 个引擎实际以 TF32/FP32 权重编译（总占 `+5.65 GiB`）；先将 ONNX 转为强类型 FP16 再编译，预计可将快层显存再降 ~45%（至 `~3.0 GiB`）、推理提速 1.6–2.0×。
-3. **重导出动态 Batch `RF-DETR` 与 `SCRFD`**：将上游静态 `batch=1` 改为动态 `batch=1..16`，消除逐帧分块串行调用开销。
+#### A. 峰值洪峰混部压测（`bench_colocated_5090_v2.json`：每档同帧触发 `scene_change` + `ASR` 双重 VLM 洪峰）
+
+| 并发机器人数 | 快层聚合 FPS（优化前 → 优化后） | 单机 FPS | 快层 GPU 推理 P50 / P95 (ms)（前 → 后） | FaceReID 跳帧率 | 并发 Qwen4 成功率 / 姓名绑定率 | 混部 VRAM 峰值 / 剩余 (MiB) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4 台** | `20.3` → **`43.6`**（**2.15×**） | `5.1 → 10.9` | `89.2/149.7` → **`44.7/109.6`** | **92%** | 4/4 / **100%** | `28,068` / **`4,539`** |
+| **8 台** | `24.0` → **`57.5`**（**2.40×**） | `3.0 → 7.2` | `157.8/262.4` → **`62.5/156.9`** | **92%** | 8/8 / **100%** | `28,124` / **`4,483`** |
+| **10 台** | `26.1` → **`59.4`**（**2.28×**） | `2.6 → 5.9` | `186.7/362.7` → **`69.1/229.6`** | **92%** | 10/10 / **100%** | `28,146` / **`4,461`** |
+
+#### B. 生产稳态错峰混部实测（10 台机器人 × 40 帧 + 错峰 10 次真实 Qwen4 ASR，约 `1.6 QPS` 稳态慢层）
+
+| 场景 | 快层聚合 FPS（单机 FPS） | 帧端到端 P50 / P95 (ms) | FaceReID 跳帧率 | 并发 Qwen4 ASR 成功率 / 有效 QPS | Qwen4 E2E P50 / P95 (ms) | Qwen4 姓名绑定率 | VRAM 占用 / 剩余 (MiB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **10 台稳态错峰混部** | **`63.5 FPS`**（`6.4/台`） | `138.5 / 299.4` | **90.2%** | **10/10**（`1.59 QPS`） | **`702.5` / `1,958.9`** | **100% (10/10)** | `28,141` / **`4,466`** |
+
+> **工程结论**：当前单模块 `DetPose(b=8)` 已达 **`206.0 FPS`**；单卡同跑 `Qwen4-35B-A3B` 稳态下限主要受 **Windows WDDM 双进程 CUDA 上下文时间片调度**制约（`llama-server.exe` 与 `python.exe` 竞争 GPU 时间片），单卡 10 台稳态已达 **`63.5 FPS`（~`6.4 FPS/台`）+ `Qwen4 E2E P50 = 702.5 ms` + `4.46 GiB` 显存余量**。若未来二期需要单卡 10–16 台机器人在全速 `15–20 FPS/台` 下零抖动运行，可通过原生 Linux + CUDA MPS（或将慢层 Qwen4 与快层拆卡）直接释放 `200+ FPS` 算力上限。
 

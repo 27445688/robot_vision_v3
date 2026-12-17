@@ -1,0 +1,445 @@
+{
+  "timestamp": "2026-12-17 19:12:23",
+  "server_config": "config/server.5090_full_gpu.json",
+  "vlm_health": {
+    "ok": true,
+    "base_url": "http://127.0.0.1:8888/v1",
+    "model": "Qwen4-35B-A3B",
+    "available_models": [
+      "Qwen4-35B-A3B"
+    ],
+    "model_matched": true,
+    "transport": "httpx",
+    "latency_ms": 99.493,
+    "error": null
+  },
+  "gallery_registered": [
+    {
+      "face_id": "user_01",
+      "name": "张三",
+      "added_samples": 1,
+      "embedded_new": 1,
+      "reused_cached": 1,
+      "total_indexed_vectors": 1,
+      "revision": 2,
+      "action": "register",
+      "state": "completed",
+      "updated_at_ms": 1797505927616
+    },
+    {
+      "face_id": "user_02",
+      "name": "李四",
+      "added_samples": 1,
+      "embedded_new": 1,
+      "reused_cached": 2,
+      "total_indexed_vectors": 2,
+      "revision": 3,
+      "action": "register",
+      "state": "completed",
+      "updated_at_ms": 1797505927642
+    }
+  ],
+  "vram_qwen4_only_mib": 23349.0,
+  "vram_after_fast_load_mib": 28012.0,
+  "fast_layer_vram_delta_mib": 4663.0,
+  "ram_before_gib": 29.6,
+  "ram_after_load_gib": 30.18,
+  "levels": [
+    {
+      "num_robots": 4,
+      "frames_per_robot": 24,
+      "total_frames": 96,
+      "fast_elapsed_s": 2.2,
+      "elapsed_s": 3.239,
+      "fast_layer": {
+        "aggregate_fps": 43.63,
+        "per_robot_fps": 10.91,
+        "frame_e2e_ms": {
+          "p50": 79.36,
+          "p95": 159.18,
+          "p99": 223.51
+        },
+        "gpu_infer_ms": {
+          "p50": 44.7,
+          "p95": 109.59
+        },
+        "avg_people_detected": 2.0,
+        "identified_person_hits": 192,
+        "face_reid_runs": 8,
+        "face_reid_skips": 88,
+        "face_reid_skip_rate": 0.9167,
+        "stereo_depth_median_m": 2.038,
+        "detected_objects": [
+          "book",
+          "cell phone",
+          "cup",
+          "dining table",
+          "laptop",
+          "potted plant"
+        ],
+        "pool_stats": {
+          "det_pose": {
+            "name": "det_pose",
+            "buckets": [
+              1,
+              4,
+              8,
+              16
+            ],
+            "queue_depth": 0,
+            "total_items": 98,
+            "total_batches": 37,
+            "avg_batch_size": 2.65,
+            "dropped": 0,
+            "last_infer_ms": 25.172,
+            "bucket_histogram": {
+              "1": 9,
+              "4": 28
+            }
+          },
+          "face_reid": {
+            "name": "face_reid",
+            "buckets": [
+              1,
+              4,
+              8,
+              16,
+              32
+            ],
+            "queue_depth": 0,
+            "total_items": 9,
+            "total_batches": 4,
+            "avg_batch_size": 2.25,
+            "dropped": 0,
+            "last_infer_ms": 30.449,
+            "bucket_histogram": {
+              "1": 1,
+              "4": 3
+            }
+          },
+          "stereo_depth": {
+            "name": "stereo_depth",
+            "buckets": [
+              1,
+              2,
+              4
+            ],
+            "queue_depth": 0,
+            "total_items": 25,
+            "total_batches": 13,
+            "avg_batch_size": 1.92,
+            "dropped": 0,
+            "last_infer_ms": 31.976,
+            "bucket_histogram": {
+              "1": 6,
+              "4": 4,
+              "2": 3
+            }
+          }
+        }
+      },
+      "slow_layer_qwen4": {
+        "requests": 4,
+        "succeeded": 4,
+        "effective_qps": 1.24,
+        "e2e_ms": {
+          "p50": 1790.97,
+          "p95": 2017.59
+        },
+        "local_name_bind_rate": 1.0,
+        "sample_feedback": {
+          "semantic_answer": "（张三）手里的杯子是蓝灰色的，很好看",
+          "scene_summary": "（张三）和（李四）坐在书桌前，挥手微笑，手持手机",
+          "emotion": "happy",
+          "person_emotions": {
+            "person_1": "happy",
+            "person_2": "neutral"
+          },
+          "timings_ms": {
+            "semantic_total_ms": 1758.098,
+            "vlm_ms": 1757.319
+          }
+        }
+      },
+      "resources": {
+        "samples": 17,
+        "vram_peak_mib": 28068.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 4539.0,
+        "fast_layer_6gb_headroom_ok": false,
+        "gpu_util_avg_pct": 48.3,
+        "gpu_util_max_pct": 71.0,
+        "power_max_w": 310.5,
+        "ram_used_peak_gib": 30.35,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 65.64
+      }
+    },
+    {
+      "num_robots": 8,
+      "frames_per_robot": 24,
+      "total_frames": 192,
+      "fast_elapsed_s": 3.338,
+      "elapsed_s": 5.115,
+      "fast_layer": {
+        "aggregate_fps": 57.52,
+        "per_robot_fps": 7.19,
+        "frame_e2e_ms": {
+          "p50": 133.39,
+          "p95": 225.71,
+          "p99": 280.74
+        },
+        "gpu_infer_ms": {
+          "p50": 62.53,
+          "p95": 156.85
+        },
+        "avg_people_detected": 2.0,
+        "identified_person_hits": 384,
+        "face_reid_runs": 16,
+        "face_reid_skips": 176,
+        "face_reid_skip_rate": 0.9167,
+        "stereo_depth_median_m": 2.038,
+        "detected_objects": [
+          "book",
+          "cell phone",
+          "cup",
+          "dining table",
+          "laptop",
+          "potted plant"
+        ],
+        "pool_stats": {
+          "det_pose": {
+            "name": "det_pose",
+            "buckets": [
+              1,
+              4,
+              8,
+              16
+            ],
+            "queue_depth": 0,
+            "total_items": 290,
+            "total_batches": 80,
+            "avg_batch_size": 3.62,
+            "dropped": 0,
+            "last_infer_ms": 30.853,
+            "bucket_histogram": {
+              "1": 14,
+              "4": 46,
+              "8": 20
+            }
+          },
+          "face_reid": {
+            "name": "face_reid",
+            "buckets": [
+              1,
+              4,
+              8,
+              16,
+              32
+            ],
+            "queue_depth": 0,
+            "total_items": 25,
+            "total_batches": 8,
+            "avg_batch_size": 3.12,
+            "dropped": 0,
+            "last_infer_ms": 62.738,
+            "bucket_histogram": {
+              "1": 1,
+              "4": 6,
+              "8": 1
+            }
+          },
+          "stereo_depth": {
+            "name": "stereo_depth",
+            "buckets": [
+              1,
+              2,
+              4
+            ],
+            "queue_depth": 0,
+            "total_items": 73,
+            "total_batches": 31,
+            "avg_batch_size": 2.35,
+            "dropped": 0,
+            "last_infer_ms": 77.558,
+            "bucket_histogram": {
+              "1": 9,
+              "4": 14,
+              "2": 8
+            }
+          }
+        }
+      },
+      "slow_layer_qwen4": {
+        "requests": 8,
+        "succeeded": 8,
+        "effective_qps": 1.56,
+        "e2e_ms": {
+          "p50": 2726.56,
+          "p95": 3244.93
+        },
+        "local_name_bind_rate": 1.0,
+        "sample_feedback": {
+          "semantic_answer": "（张三）手里的杯子是蓝灰色的，很好看",
+          "scene_summary": "明亮室内，（张三）挥手微笑，（李四）安静坐在桌旁",
+          "emotion": "happy",
+          "person_emotions": {
+            "person_1": "happy",
+            "person_2": "neutral"
+          },
+          "timings_ms": {
+            "semantic_total_ms": 2459.294,
+            "vlm_ms": 2458.211
+          }
+        }
+      },
+      "resources": {
+        "samples": 27,
+        "vram_peak_mib": 28124.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 4483.0,
+        "fast_layer_6gb_headroom_ok": false,
+        "gpu_util_avg_pct": 57.4,
+        "gpu_util_max_pct": 83.0,
+        "power_max_w": 322.0,
+        "ram_used_peak_gib": 30.3,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 65.7
+      }
+    },
+    {
+      "num_robots": 10,
+      "frames_per_robot": 24,
+      "total_frames": 240,
+      "fast_elapsed_s": 4.042,
+      "elapsed_s": 6.529,
+      "fast_layer": {
+        "aggregate_fps": 59.38,
+        "per_robot_fps": 5.94,
+        "frame_e2e_ms": {
+          "p50": 143.02,
+          "p95": 296.51,
+          "p99": 345.15
+        },
+        "gpu_infer_ms": {
+          "p50": 69.1,
+          "p95": 229.61
+        },
+        "avg_people_detected": 2.0,
+        "identified_person_hits": 480,
+        "face_reid_runs": 20,
+        "face_reid_skips": 220,
+        "face_reid_skip_rate": 0.9167,
+        "stereo_depth_median_m": 2.038,
+        "detected_objects": [
+          "book",
+          "cell phone",
+          "cup",
+          "dining table",
+          "laptop",
+          "potted plant"
+        ],
+        "pool_stats": {
+          "det_pose": {
+            "name": "det_pose",
+            "buckets": [
+              1,
+              4,
+              8,
+              16
+            ],
+            "queue_depth": 0,
+            "total_items": 530,
+            "total_batches": 126,
+            "avg_batch_size": 4.21,
+            "dropped": 0,
+            "last_infer_ms": 35.829,
+            "bucket_histogram": {
+              "1": 17,
+              "4": 62,
+              "8": 43,
+              "16": 4
+            }
+          },
+          "face_reid": {
+            "name": "face_reid",
+            "buckets": [
+              1,
+              4,
+              8,
+              16,
+              32
+            ],
+            "queue_depth": 0,
+            "total_items": 45,
+            "total_batches": 11,
+            "avg_batch_size": 4.09,
+            "dropped": 0,
+            "last_infer_ms": 52.061,
+            "bucket_histogram": {
+              "1": 1,
+              "4": 7,
+              "8": 2,
+              "16": 1
+            }
+          },
+          "stereo_depth": {
+            "name": "stereo_depth",
+            "buckets": [
+              1,
+              2,
+              4
+            ],
+            "queue_depth": 0,
+            "total_items": 133,
+            "total_batches": 54,
+            "avg_batch_size": 2.46,
+            "dropped": 0,
+            "last_infer_ms": 52.837,
+            "bucket_histogram": {
+              "1": 15,
+              "4": 26,
+              "2": 13
+            }
+          }
+        }
+      },
+      "slow_layer_qwen4": {
+        "requests": 10,
+        "succeeded": 10,
+        "effective_qps": 1.53,
+        "e2e_ms": {
+          "p50": 3975.79,
+          "p95": 4225.43
+        },
+        "local_name_bind_rate": 1.0,
+        "sample_feedback": {
+          "semantic_answer": "（张三）手里的杯子是蓝灰色的，很好看",
+          "scene_summary": "明亮室内，（张三）举杯挥手，（李四）持手机微笑",
+          "emotion": "happy",
+          "person_emotions": {
+            "person_1": "happy",
+            "person_2": "happy"
+          },
+          "timings_ms": {
+            "semantic_total_ms": 2375.204,
+            "vlm_ms": 2374.554
+          }
+        }
+      },
+      "resources": {
+        "samples": 34,
+        "vram_peak_mib": 28146.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 4461.0,
+        "fast_layer_6gb_headroom_ok": false,
+        "gpu_util_avg_pct": 54.2,
+        "gpu_util_max_pct": 80.0,
+        "power_max_w": 342.3,
+        "ram_used_peak_gib": 30.34,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 65.66
+      }
+    }
+  ]
+}

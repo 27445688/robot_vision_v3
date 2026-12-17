@@ -8,7 +8,9 @@ Implements all 3 stateless shared GPU branches behind ``SharedGpuInferencePool``
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,7 @@ import cv2
 import numpy as np
 
 from vision_v3.core.types import Box, Keypoints133
-from vision_v3.inference.trt_runtime import NativeTrtRunner, OnnxGpuRunner, load_gpu_runner
+from vision_v3.inference.trt_runtime import NativeTrtRunner, OnnxGpuRunner, load_gpu_runner, resolve_model_path
 
 # Standard COCO-91 class ID map used by DETR / RF-DETR models (1-indexed with gaps).
 COCO91_LABELS: dict[int, str] = {
@@ -69,6 +71,11 @@ _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _IMAGENET_MEAN_255 = (123.675, 116.28, 103.53)
 _IMAGENET_INV_STD_255 = (1.0 / np.array([58.395, 57.12, 57.375], dtype=np.float32)).reshape(1, 3, 1, 1)
+# Precomputed exact per-channel uint8 -> float32 ImageNet normalization LUTs (eliminates float32 scalar div)
+_LUT_IMAGENET_R = ((np.arange(256, dtype=np.float32) - 123.675) / 58.395).astype(np.float32)
+_LUT_IMAGENET_G = ((np.arange(256, dtype=np.float32) - 116.28) / 57.12).astype(np.float32)
+_LUT_IMAGENET_B = ((np.arange(256, dtype=np.float32) - 103.53) / 57.375).astype(np.float32)
+_PREP_WORKERS = max(2, min(8, os.cpu_count() or 4))
 
 # Standard InsightFace ArcFace 112x112 5-point canonical alignment template
 _ARCFACE_DST_5 = np.array(
@@ -112,7 +119,7 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
 
 
 def _file_sig(path: str | Path) -> str:
-    p = Path(path)
+    p = resolve_model_path(path)
     if not p.exists():
         return f"missing:{p.name}"
     st = p.stat()
@@ -146,6 +153,14 @@ class GpuDetPoseBackend:
         self.det_input_size = det_input_size
         self._det_runner: NativeTrtRunner | OnnxGpuRunner | None = None
         self._pose_runner: NativeTrtRunner | OnnxGpuRunner | None = None
+        self._prep_pool: ThreadPoolExecutor | None = None
+        self._det_buf: np.ndarray | None = None
+        self._pose_buf: np.ndarray | None = None
+
+    def _get_prep_pool(self) -> ThreadPoolExecutor:
+        if self._prep_pool is None:
+            self._prep_pool = ThreadPoolExecutor(max_workers=_PREP_WORKERS, thread_name_prefix="detpose_prep")
+        return self._prep_pool
 
     def load(self) -> "GpuDetPoseBackend":
         if self._det_runner is None:
@@ -155,6 +170,9 @@ class GpuDetPoseBackend:
         return self
 
     def close(self) -> None:
+        if self._prep_pool is not None:
+            self._prep_pool.shutdown(wait=False)
+            self._prep_pool = None
         if self._det_runner is not None:
             self._det_runner.close()
             self._det_runner = None
@@ -163,13 +181,26 @@ class GpuDetPoseBackend:
             self._pose_runner = None
 
     def _preprocess_det_batch(self, images_bgr: list[np.ndarray]) -> np.ndarray:
-        """Fused C++ SIMD resize + BGR->RGB + mean-sub + NCHW for RF-DETR."""
-        sz = (self.det_input_size, self.det_input_size)
-        # Note: cv2.dnn.blobFromImages subtracts mean in BGR order before swapRB!
-        mean_bgr = (_IMAGENET_MEAN_255[2], _IMAGENET_MEAN_255[1], _IMAGENET_MEAN_255[0])
-        blob = cv2.dnn.blobFromImages(images_bgr, scalefactor=1.0, size=sz, mean=mean_bgr, swapRB=True, crop=False)
-        blob *= _IMAGENET_INV_STD_255
-        return blob
+        """Multi-threaded cv2.resize + exact 256-entry float32 LUT directly into reusable NCHW buffer."""
+        n = len(images_bgr)
+        sz = self.det_input_size
+        if self._det_buf is None or self._det_buf.shape[0] < n or self._det_buf.shape[2] != sz:
+            self._det_buf = np.empty((max(n, 8), 3, sz, sz), dtype=np.float32)
+        out = self._det_buf[:n]
+
+        def _prep_one(idx: int) -> None:
+            im = images_bgr[idx]
+            if im.shape[0] != sz or im.shape[1] != sz:
+                im = cv2.resize(im, (sz, sz), interpolation=cv2.INTER_LINEAR)
+            out[idx, 0] = _LUT_IMAGENET_R[im[:, :, 2]]
+            out[idx, 1] = _LUT_IMAGENET_G[im[:, :, 1]]
+            out[idx, 2] = _LUT_IMAGENET_B[im[:, :, 0]]
+
+        if n <= 1:
+            _prep_one(0)
+        else:
+            list(self._get_prep_pool().map(_prep_one, range(n)))
+        return out
 
     def _preprocess_det(self, image_bgr: np.ndarray) -> np.ndarray:
         return self._preprocess_det_batch([image_bgr])
@@ -213,13 +244,14 @@ class GpuDetPoseBackend:
         det_out = self._det_runner.run({det_in_name: det_batch})
         pred_boxes = det_out.get("pred_boxes")
         pred_logits = det_out.get("pred_logits")
+        if pred_logits is None:
+            pred_logits = det_out.get("logits")
         if pred_boxes is None or pred_logits is None:
             outs = list(det_out.values())
             pred_boxes, pred_logits = outs[0], outs[1]
 
         outputs: list[DetPoseRawOutput] = []
-        pose_crops_bgr: list[np.ndarray] = []
-        pose_inv_mats: list[np.ndarray] = []
+        pose_jobs: list[tuple[np.ndarray, Box]] = []
         pose_owners: list[tuple[int, int]] = []  # (frame_idx, person_idx)
 
         for f_idx, img_bgr in enumerate(images_bgr):
@@ -251,9 +283,7 @@ class GpuDetPoseBackend:
                         continue
                     p_slot = len(people)
                     people.append(RawPersonDetPose(box=box, confidence=float(scores[raw_i]), keypoints=None, track_id=None))
-                    crop_bgr, inv_m = self._warp_person_for_rtmw(img_bgr, box)
-                    pose_crops_bgr.append(crop_bgr)
-                    pose_inv_mats.append(inv_m)
+                    pose_jobs.append((img_bgr, box))
                     pose_owners.append((f_idx, p_slot))
 
             # Desktop objects (non-person COCO classes)
@@ -274,13 +304,27 @@ class GpuDetPoseBackend:
 
             outputs.append(DetPoseRawOutput(people=people, objects=objects))
 
-        # 2. Run ONE batched RTMW-L 133 GPU pass across all detected people in the batch!
-        if pose_crops_bgr:
-            mean_bgr = (_IMAGENET_MEAN_255[2], _IMAGENET_MEAN_255[1], _IMAGENET_MEAN_255[0])
-            pose_batch = cv2.dnn.blobFromImages(
-                pose_crops_bgr, scalefactor=1.0, size=(288, 384), mean=mean_bgr, swapRB=True, crop=False
-            )
-            pose_batch *= _IMAGENET_INV_STD_255
+        # 2. Run ONE batched RTMW-L 133 GPU pass with parallel fused warpAffine + LUT preprocessing!
+        if pose_jobs:
+            n_pose = len(pose_jobs)
+            if self._pose_buf is None or self._pose_buf.shape[0] < n_pose:
+                self._pose_buf = np.empty((max(n_pose, 16), 3, 384, 288), dtype=np.float32)
+            pose_batch = self._pose_buf[:n_pose]
+            pose_inv_mats: list[np.ndarray] = [np.empty((2, 3), dtype=np.float32)] * n_pose
+
+            def _prep_pose_one(idx: int) -> None:
+                im_bgr, pbox = pose_jobs[idx]
+                crop_bgr, inv_m = self._warp_person_for_rtmw(im_bgr, pbox)
+                pose_inv_mats[idx] = inv_m
+                pose_batch[idx, 0] = _LUT_IMAGENET_R[crop_bgr[:, :, 2]]
+                pose_batch[idx, 1] = _LUT_IMAGENET_G[crop_bgr[:, :, 1]]
+                pose_batch[idx, 2] = _LUT_IMAGENET_B[crop_bgr[:, :, 0]]
+
+            if n_pose <= 1:
+                _prep_pose_one(0)
+            else:
+                list(self._get_prep_pool().map(_prep_pose_one, range(n_pose)))
+
             pose_out = self._pose_runner.run({pose_in_name: pose_batch})
             simcc_x = pose_out.get("simcc_x")
             simcc_y = pose_out.get("simcc_y")
@@ -366,24 +410,9 @@ class GpuFaceReIDBackend:
         self._anchor_cache[stride] = anchors
         return anchors
 
-    def _detect_faces_scrfd(self, image_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return (boxes_xyxy [N,4], scores [N], landmarks5 [N,5,2]) in pixel coords."""
-        assert self._scrfd is not None
-        h, w = image_bgr.shape[:2]
-        in_size = 640
-        scale = min(in_size / float(max(1, w)), in_size / float(max(1, h)))
-        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-        resized = cv2.resize(image_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas = np.zeros((in_size, in_size, 3), dtype=np.uint8)
-        canvas[:nh, :nw] = resized
-        blob = cv2.dnn.blobFromImage(
-            canvas, scalefactor=1.0 / 128.0, size=(in_size, in_size), mean=(127.5, 127.5, 127.5), swapRB=True, crop=False
-        )
-
-        in_name = self._scrfd.input_names[0]
-        raw = self._scrfd.run({in_name: blob})
-        outs = [raw[n] for n in self._scrfd.output_names]
-        # SCRFD-10G has 9 outputs: 3 score tensors, 3 bbox tensors, 3 kps tensors (strides 8, 16, 32)
+    def _decode_scrfd_outputs(
+        self, outs: list[np.ndarray], scale: float, in_size: int = 640
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         scores_list: list[np.ndarray] = []
         boxes_list: list[np.ndarray] = []
         kps_list: list[np.ndarray] = []
@@ -409,12 +438,79 @@ class GpuFaceReIDBackend:
             kps_list.append(k / scale)
 
         if not boxes_list:
-            return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32), np.zeros((0, 5, 2), dtype=np.float32)
+            return (
+                np.zeros((0, 4), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0, 5, 2), dtype=np.float32),
+            )
         boxes = np.concatenate(boxes_list, axis=0)
         scores = np.concatenate(scores_list, axis=0)
         kps = np.concatenate(kps_list, axis=0)
         keep = _nms_xyxy(boxes, scores, iou_thr=0.40)
         return boxes[keep], scores[keep], kps[keep]
+
+    def _detect_faces_scrfd_batch(
+        self, images_bgr: list[np.ndarray]
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Batched SCRFD face detection supporting both dynamic [B,N,C] and static [N,C] engines."""
+        assert self._scrfd is not None
+        if not images_bgr:
+            return []
+        in_size = 640
+        canvases: list[np.ndarray] = []
+        scales: list[float] = []
+        for img in images_bgr:
+            h, w = img.shape[:2]
+            scale = min(in_size / float(max(1, w)), in_size / float(max(1, h)))
+            nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+            resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+            canvas = np.zeros((in_size, in_size, 3), dtype=np.uint8)
+            canvas[:nh, :nw] = resized
+            canvases.append(canvas)
+            scales.append(scale)
+
+        blobs = cv2.dnn.blobFromImages(
+            canvases,
+            scalefactor=1.0 / 128.0,
+            size=(in_size, in_size),
+            mean=(127.5, 127.5, 127.5),
+            swapRB=True,
+            crop=False,
+        )
+        in_name = self._scrfd.input_names[0]
+        out_names = self._scrfd.output_names
+        n_imgs = len(images_bgr)
+
+        # Check if runner supports dynamic batch > 1 (or single image)
+        can_batch = n_imgs == 1 or getattr(self._scrfd, "max_batch_size", 1) > 1
+        if isinstance(self._scrfd, OnnxGpuRunner):
+            can_batch = n_imgs == 1 or self._scrfd._static_batch != 1
+
+        if can_batch:
+            raw = self._scrfd.run({in_name: blobs})
+            outs_all = [raw[n] for n in out_names]
+            results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            for i in range(n_imgs):
+                if outs_all[0].ndim == 3:
+                    per_outs = [t[i] for t in outs_all]
+                elif n_imgs == 1:
+                    per_outs = outs_all
+                else:
+                    per_outs = [t[i * (t.shape[0] // n_imgs) : (i + 1) * (t.shape[0] // n_imgs)] for t in outs_all]
+                results.append(self._decode_scrfd_outputs(per_outs, scales[i], in_size))
+            return results
+
+        # Static batch=1 fallback
+        results = []
+        for i in range(n_imgs):
+            raw = self._scrfd.run({in_name: blobs[i : i + 1]})
+            per_outs = [raw[n] for n in out_names]
+            results.append(self._decode_scrfd_outputs(per_outs, scales[i], in_size))
+        return results
+
+    def _detect_faces_scrfd(self, image_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (boxes_xyxy [N,4], scores [N], landmarks5 [N,5,2]) in pixel coords."""
+        return self._detect_faces_scrfd_batch([image_bgr])[0]
 
     def _align_face_bgr_112(self, image_bgr: np.ndarray, lmk5: np.ndarray | None) -> np.ndarray:
         if lmk5 is not None and lmk5.shape == (5, 2):
@@ -476,10 +572,11 @@ class GpuFaceReIDBackend:
             for item in items
         ]
 
+        batch_faces = self._detect_faces_scrfd_batch([item.image_bgr for item in items])
         for idx, item in enumerate(items):
             img = item.image_bgr
             h, w = img.shape[:2]
-            boxes, scores, kps = self._detect_faces_scrfd(img)
+            boxes, scores, kps = batch_faces[idx]
             for f_i in range(boxes.shape[0]):
                 x1, y1, x2, y2 = boxes[f_i]
                 fbox = Box(float(x1), float(y1), float(x2), float(y2)).clipped(w, h)

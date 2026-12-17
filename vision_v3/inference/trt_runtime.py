@@ -329,14 +329,25 @@ class OnnxGpuRunner:
         return
 
 
+def resolve_model_path(model_path: str | Path) -> Path:
+    """Resolve a model path against CWD first, then the project root if relative."""
+    p = Path(model_path)
+    if p.is_absolute() or p.exists():
+        return p
+    project_candidate = Path(__file__).resolve().parents[2] / p
+    if project_candidate.exists():
+        return project_candidate
+    return p
+
+
 def load_gpu_runner(model_path: str | Path, *, backend: str = "tensorrt") -> NativeTrtRunner | OnnxGpuRunner:
     """Load a TensorRT ``.engine`` or ONNX ``.onnx`` model cleanly for the requested backend."""
-    path = Path(model_path)
+    path = resolve_model_path(model_path)
     if backend == "tensorrt":
         if path.suffix.lower() in {".engine", ".plan", ".trt"} and path.exists():
             return NativeTrtRunner(path)
         # Allow passing .onnx while sibling *_fp16.engine exists
-        alt_engine = path.with_name(path.stem + "_fp16.engine")
+        alt_engine = resolve_model_path(path.with_name(path.stem + "_fp16.engine"))
         if alt_engine.exists():
             return NativeTrtRunner(alt_engine)
         if path.suffix.lower() == ".onnx" and path.exists():

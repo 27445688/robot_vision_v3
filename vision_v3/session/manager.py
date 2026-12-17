@@ -84,12 +84,16 @@ class SessionManager:
         cutoff = time.monotonic() - self.server_config.service.session_idle_timeout_s
         stale = [rid for rid, sess in self._sessions.items() if sess.last_active_mono < cutoff]
         for rid in stale:
-            del self._sessions[rid]
+            self._sessions.pop(rid).cancel_background_tasks()
         return len(stale)
 
     def remove(self, robot_id: str) -> bool:
         with self._lock:
-            return self._sessions.pop(robot_id, None) is not None
+            sess = self._sessions.pop(robot_id, None)
+            if sess is None:
+                return False
+            sess.cancel_background_tasks()
+            return True
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -108,6 +112,10 @@ class SessionManager:
         }
 
     def close(self) -> None:
+        with self._lock:
+            for sess in self._sessions.values():
+                sess.cancel_background_tasks()
+            self._sessions.clear()
         self.gpu_pool.close()
         self.gallery_manager.close()
 

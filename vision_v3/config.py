@@ -48,6 +48,7 @@ class FaceReIDPoolConfig(StrictModel):
     batch_buckets: list[int] = Field(default_factory=lambda: [1, 4, 8, 16, 32])
     max_wait_ms: float = Field(default=6.0, ge=0.0, le=100.0)
     max_queue_size: int = Field(default=256, ge=1)
+    identified_refresh_ms: int = Field(default=1000, ge=0, le=30000)
 
     @field_validator("batch_buckets")
     @classmethod
@@ -66,6 +67,7 @@ class StereoDepthPoolConfig(StrictModel):
     batch_buckets: list[int] = Field(default_factory=lambda: [1, 4, 8])
     max_wait_ms: float = Field(default=10.0, ge=0.0, le=100.0)
     max_queue_size: int = Field(default=64, ge=1)
+    async_stereo: bool = False
 
     @field_validator("batch_buckets")
     @classmethod
@@ -98,6 +100,7 @@ class SemanticVlmConfig(StrictModel):
     response_format_json: bool = True
     stream: bool = False
     use_httpx: bool = True
+    async_frame_semantic: bool = False
     extra_body: dict[str, Any] = Field(default_factory=dict)
     fallback_provider: str | None = "dashscope"
     fallback_base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"

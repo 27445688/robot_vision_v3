@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 
 from vision_v3.config import load_server_config
-from vision_v3.inference.gpu_backends import COCO91_LABELS, _l2_normalize, _nms_xyxy
+from vision_v3.inference.gpu_backends import COCO91_LABELS, GpuFaceReIDBackend, _l2_normalize, _nms_xyxy
+from vision_v3.inference.trt_runtime import resolve_model_path
 
 
 def test_5090_full_gpu_config_strict_validation() -> None:
@@ -16,6 +17,10 @@ def test_5090_full_gpu_config_strict_validation() -> None:
     assert cfg.gpu_pool.det_pose.backend == "tensorrt"
     assert cfg.gpu_pool.face_reid.backend == "tensorrt"
     assert cfg.gpu_pool.stereo_depth.backend == "tensorrt"
+    assert cfg.gpu_pool.det_pose.detector_model.startswith("models/")
+    assert cfg.gpu_pool.face_reid.face_detector_model.startswith("models/")
+    assert cfg.gpu_pool.face_reid.identified_refresh_ms == 1000
+    assert cfg.gpu_pool.stereo_depth.model.startswith("models/")
     assert cfg.gpu_pool.stereo_depth.input_width % 32 == 0
     assert cfg.gpu_pool.stereo_depth.input_height % 32 == 0
     assert cfg.semantic_vlm.model == "Qwen4-35B-A3B"
@@ -32,3 +37,45 @@ def test_gpu_backend_nms_and_l2_and_coco_labels() -> None:
     assert np.allclose(vec, np.array([0.6, 0.8], dtype=np.float32))
     assert COCO91_LABELS[1] == "person"
     assert COCO91_LABELS[47] == "cup"
+
+
+def test_resolve_model_path_and_scrfd_dynamic_batch_decode(tmp_path: Path) -> None:
+    # Existing relative path resolves to project root even if passed relative
+    resolved = resolve_model_path("config/server.5090_full_gpu.json")
+    assert resolved.exists()
+    # Non-existent relative path preserves Path cleanly
+    missing = resolve_model_path("models/definitely_missing_test_file.engine")
+    assert missing.name == "definitely_missing_test_file.engine"
+
+    # Mock dynamic-batch [B, N, C] SCRFD runner
+    class _MockDynScrfd:
+        input_names = ["input.1"]
+        output_names = [f"o{i}" for i in range(9)]
+        max_batch_size = 16
+
+        def run(self, inputs):
+            b = inputs["input.1"].shape[0]
+            outs = {}
+            sizes = (12800, 3200, 800)
+            for idx, n in enumerate(sizes):
+                sc = np.zeros((b, n, 1), dtype=np.float32)
+                bb = np.zeros((b, n, 4), dtype=np.float32)
+                kp = np.zeros((b, n, 10), dtype=np.float32)
+                if idx == 1:  # stride 16
+                    for bi in range(b):
+                        sc[bi, 100 + bi, 0] = 0.92
+                        bb[bi, 100 + bi] = [4.0, 4.0, 4.0, 4.0]
+                outs[f"o{idx}"] = sc
+                outs[f"o{idx + 3}"] = bb
+                outs[f"o{idx + 6}"] = kp
+            return outs
+
+    backend = GpuFaceReIDBackend("a", "b", "c")
+    backend._scrfd = _MockDynScrfd()  # type: ignore[assignment]
+    imgs = [np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(3)]
+    res = backend._detect_faces_scrfd_batch(imgs)
+    assert len(res) == 3
+    for boxes, scores, kps in res:
+        assert boxes.shape == (1, 4)
+        assert scores.shape == (1,) and scores[0] > 0.9
+        assert kps.shape == (1, 5, 2)

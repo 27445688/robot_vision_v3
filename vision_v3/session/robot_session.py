@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -10,7 +11,7 @@ import numpy as np
 
 from vision_v3.attention.engine import AttentionDecision, MultiPersonAttentionEngine
 from vision_v3.compat.v2_adapter import LegacyV2CompatAdapter
-from vision_v3.config import LiveCalibrationStore, RobotProfile
+from vision_v3.config import HostCalibrationConfig, LiveCalibrationStore, RobotProfile
 from vision_v3.contracts.messages import (
     AsrEvent,
     EmbeddedTelemetry,
@@ -22,6 +23,7 @@ from vision_v3.core.clock import ClockRecorder, PipelineSpan
 from vision_v3.core.frame_ring import FrameRing
 from vision_v3.core.types import Detection3D, FaceObservation, Person3D, StereoFrame, WorldSnapshot
 from vision_v3.gallery.manager import MultiTenantGalleryManager
+from vision_v3.inference.backends import DetPoseRawOutput, StereoDepthInput
 from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.perception.fusion import PersonFaceReIDFusion
 from vision_v3.perception.stereo import (
@@ -85,7 +87,12 @@ class RobotSession:
         self.trigger_policy = SemanticTriggerPolicy()
 
         self._last_stereo_ms: int = 0
+        self._last_face_reid_ms: int = 0
+        self._face_reid_runs: int = 0
+        self._face_reid_skips: int = 0
         self._last_depth_map: np.ndarray | None = None
+        self._stereo_inflight: asyncio.Task[None] | None = None
+        self._semantic_inflight: asyncio.Task[None] | None = None
         self._last_attention: AttentionDecision | None = None
         self._last_feedback: VisionFeedback | None = None
         self._last_active_mono: float = time.monotonic()
@@ -99,6 +106,59 @@ class RobotSession:
         self._last_active_mono = time.monotonic()
         self.attention.update_telemetry(telemetry)
 
+    def _should_run_face_reid(
+        self,
+        det_out: DetPoseRawOutput,
+        now_ms: int,
+        cal: HostCalibrationConfig,
+    ) -> bool:
+        """Skip per-frame FaceReID when every detected body matches an already-identified track."""
+        refresh_ms = self.gpu_pool.config.face_reid.identified_refresh_ms
+        if refresh_ms <= 0:
+            return True
+        people = det_out.people[: self.gpu_pool.config.det_pose.max_people_per_frame]
+        if not people:
+            return False
+        if (
+            self._last_face_reid_ms <= 0
+            or now_ms < self._last_face_reid_ms
+            or (now_ms - self._last_face_reid_ms) >= refresh_ms
+        ):
+            return True
+        prev_snap = self.frame_ring.latest()
+        if prev_snap is None or not prev_snap.people:
+            return True
+        prev_identified = [
+            p
+            for p in prev_snap.people
+            if p.identity_state == "identified" and p.name and p.body_box is not None
+        ]
+        if len(people) > len(prev_identified):
+            return True
+        for i in range(len(people)):
+            for j in range(i + 1, len(people)):
+                if people[i].box.iou(people[j].box) >= cal.identity.crowd_iou:
+                    return True
+        used_prev: set[int] = set()
+        for raw_p in people:
+            best_idx: int | None = None
+            best_score = -1.0
+            for idx, prev_p in enumerate(prev_identified):
+                if idx in used_prev or prev_p.body_box is None:
+                    continue
+                if raw_p.track_id is not None and prev_p.body_track_id == raw_p.track_id:
+                    best_idx = idx
+                    best_score = 2.0
+                    break
+                iou = raw_p.box.iou(prev_p.body_box)
+                if iou >= 0.45 and iou > best_score:
+                    best_idx = idx
+                    best_score = iou
+            if best_idx is None:
+                return True
+            used_prev.add(best_idx)
+        return False
+
     async def process_frame(self, frame: StereoFrame) -> FrameStepResult:
         self._last_active_mono = time.monotonic()
         cal = self.calibration_store.current
@@ -107,15 +167,51 @@ class RobotSession:
 
         # Decide whether to run stereo depth on this frame (throttled to stereo_depth.target_hz)
         stereo_interval_ms = 1000.0 / max(1.0, self.gpu_pool.config.stereo_depth.target_hz)
-        run_stereo = (
+        stereo_due = (
             frame.is_stereo
+            and frame.right_bgr is not None
             and (self._last_depth_map is None or (frame.device_ts_ms - self._last_stereo_ms) >= stereo_interval_ms)
         )
+        # First frame always awaits stereo synchronously so Frame 1 immediately has metric 3D depth;
+        # steady-state frames may refresh stereo asynchronously when async_stereo=True.
+        run_stereo_sync = stereo_due and (
+            self._last_depth_map is None or not self.gpu_pool.config.stereo_depth.async_stereo
+        )
+        if stereo_due and not run_stereo_sync and frame.right_bgr is not None:
+            if self._stereo_inflight is None or self._stereo_inflight.done():
+                left_ref = frame.left_bgr
+                right_ref = frame.right_bgr
+                stereo_ts = frame.device_ts_ms
 
-        # 1. Shared GPU fast inference (DetPose || Stereo -> FaceReID)
-        fast = await self.gpu_pool.infer_frame(frame, self.profile.stereo, run_stereo=run_stereo)
+                async def _bg_stereo() -> None:
+                    res = await self.gpu_pool.stereo_batcher.submit(
+                        StereoDepthInput(
+                            left_bgr=left_ref,
+                            right_bgr=right_ref,
+                            fx=self.profile.stereo.fx,
+                            baseline_m=self.profile.stereo.baseline_m,
+                        )
+                    )
+                    self._last_depth_map = res.value.depth_map_m
+                    self._last_stereo_ms = stereo_ts
+
+                self._stereo_inflight = asyncio.create_task(_bg_stereo())
+
+        # 1. Shared GPU fast inference (DetPose || Stereo -> gated FaceReID)
+        fast = await self.gpu_pool.infer_frame(
+            frame,
+            self.profile.stereo,
+            run_stereo=run_stereo_sync,
+            should_run_face_reid=lambda det_out: self._should_run_face_reid(det_out, frame.device_ts_ms, cal),
+        )
         span.record("batch_queue_ms", fast.max_queue_wait_ms)
         span.record("fast_infer_ms", fast.total_infer_ms)
+
+        if fast.face_reid is not None:
+            self._last_face_reid_ms = frame.device_ts_ms
+            self._face_reid_runs += 1
+        elif fast.det_pose.value.people:
+            self._face_reid_skips += 1
 
         if fast.stereo_depth is not None:
             self._last_depth_map = fast.stereo_depth.value.depth_map_m
@@ -265,14 +361,33 @@ class RobotSession:
         feedback: VisionFeedback | None = None
         trig = self.trigger_policy.evaluate_frame(snapshot, attention.events, thresholds=cal.semantic_trigger)
         if trig.should_run and trig.trigger is not None:
-            with span.measure("semantic_ms"):
-                feedback = await self.semantic_service.analyze(
-                    snapshot,
-                    attention,
-                    trigger=trig.trigger,
-                    calibration=cal,
-                )
-                self._last_feedback = feedback
+            if self.semantic_service.config.async_frame_semantic:
+                span.record("semantic_ms", 0.0)
+                if self._semantic_inflight is None or self._semantic_inflight.done():
+                    trig_kind = trig.trigger
+
+                    async def _bg_semantic() -> None:
+                        try:
+                            fb = await self.semantic_service.analyze(
+                                snapshot,
+                                attention,
+                                trigger=trig_kind,
+                                calibration=cal,
+                            )
+                            self._last_feedback = fb
+                        except Exception:
+                            return
+
+                    self._semantic_inflight = asyncio.create_task(_bg_semantic())
+            else:
+                with span.measure("semantic_ms"):
+                    feedback = await self.semantic_service.analyze(
+                        snapshot,
+                        attention,
+                        trigger=trig.trigger,
+                        calibration=cal,
+                    )
+                    self._last_feedback = feedback
         else:
             span.record("semantic_ms", 0.0)
 
@@ -368,6 +483,14 @@ class RobotSession:
                 result["feedback"] = fb.model_dump()
         return result
 
+    def cancel_background_tasks(self) -> None:
+        """Cancel any in-flight background stereo/semantic tasks on session teardown."""
+        for attr in ("_stereo_inflight", "_semantic_inflight"):
+            task = getattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+            setattr(self, attr, None)
+
     def state_snapshot(self) -> dict[str, Any]:
         snap = self.frame_ring.latest()
         return {
@@ -375,6 +498,8 @@ class RobotSession:
             "tenant_id": self.profile.tenant_id,
             "mic_mount": self.profile.mic_mount,
             "frames_processed": self._frames_processed,
+            "face_reid_runs": self._face_reid_runs,
+            "face_reid_skips": self._face_reid_skips,
             "frame_ring": self.frame_ring.stats(),
             "gaze_target": self._last_attention.command.model_dump() if self._last_attention else None,
             "latest_feedback": self._last_feedback.model_dump() if self._last_feedback else None,

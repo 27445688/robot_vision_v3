@@ -10,8 +10,8 @@
     "det_pose": {
       "backend": "tensorrt",
       "detector_kind": "rf_detr",
-      "detector_model": "C:/models/fast_layer/rf_detr_small_fp16.engine",
-      "pose_model": "C:/models/fast_layer/rtmw_l_133_fp16.engine",
+      "detector_model": "models/rf_detr_small_fp16.engine",
+      "pose_model": "models/rtmw_l_133_fp16.engine",
       "batch_buckets": [1, 4, 8, 16],
       "max_wait_ms": 6.0,
       "max_queue_size": 128,
@@ -19,22 +19,24 @@
     },
     "face_reid": {
       "backend": "tensorrt",
-      "face_detector_model": "C:/models/fast_layer/scrfd_10g_fp16.engine",
-      "face_recog_model": "C:/models/fast_layer/arcface_w600k_r50_fp16.engine",
-      "reid_model": "C:/models/fast_layer/osnet_ain_x1_0_fp16.engine",
+      "face_detector_model": "models/scrfd_10g_fp16.engine",
+      "face_recog_model": "models/arcface_w600k_r50_fp16.engine",
+      "reid_model": "models/osnet_ain_x1_0_fp16.engine",
       "batch_buckets": [1, 4, 8, 16, 32],
       "max_wait_ms": 6.0,
-      "max_queue_size": 256
+      "max_queue_size": 256,
+      "identified_refresh_ms": 1000
     },
     "stereo_depth": {
       "backend": "tensorrt",
-      "model": "C:/models/fast_layer/fast_foundation_stereo_480x256_fp16.engine",
-      "target_hz": 8.0,
+      "model": "models/fast_foundation_stereo_480x256_fp16.engine",
+      "target_hz": 4.0,
       "input_width": 480,
       "input_height": 256,
       "batch_buckets": [1, 2, 4],
       "max_wait_ms": 10.0,
-      "max_queue_size": 64
+      "max_queue_size": 64,
+      "async_stereo": true
     }
   },
   "semantic_vlm": {
@@ -54,6 +56,7 @@
     "response_format_json": true,
     "stream": true,
     "use_httpx": true,
+    "async_frame_semantic": true,
     "extra_body": {
       "cache_prompt": true
     },

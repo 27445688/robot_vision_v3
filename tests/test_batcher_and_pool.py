@@ -79,3 +79,130 @@ def test_shared_gpu_pool_runs_detpose_and_stereo_in_parallel_threads() -> None:
         assert pool.stats()["stereo_depth"]["total_items"] == 2
     finally:
         pool.close()
+
+
+def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcomer(tmp_path) -> None:
+    from vision_v3.config import (
+        FaceReIDPoolConfig,
+        GalleryConfig,
+        HostCalibrationConfig,
+        IdentityThresholds,
+        LiveCalibrationStore,
+        SemanticVlmConfig,
+        ServerConfig,
+        ServiceConfig,
+    )
+    from vision_v3.core.types import Box
+    from vision_v3.inference.backends import DetPoseRawOutput, RawPersonDetPose
+    from vision_v3.session.manager import SessionManager
+
+    # Mutable detector script so we can inject a newcomer mid-stream
+    boxes_mode = {"two": False}
+
+    class ScriptedDetBackend(FakeDetPoseBackend):
+        def infer_batch(self, images_bgr, bucket_size):
+            outs = super().infer_batch(images_bgr, bucket_size)
+            if boxes_mode["two"]:
+                for out in outs:
+                    out.people.append(
+                        RawPersonDetPose(box=Box(10.0, 30.0, 95.0, 230.0), confidence=0.92, keypoints=None, track_id=2)
+                    )
+            return outs
+
+    srv = ServerConfig(
+        service=ServiceConfig(clock_log_path=None),
+        gpu_pool=GpuPoolConfig(face_reid=FaceReIDPoolConfig(identified_refresh_ms=1000)),
+        semantic_vlm=SemanticVlmConfig(provider="fake"),
+        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+    )
+    cal = LiveCalibrationStore(
+        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=2, face_vote_window=3))
+    )
+    pool = SharedGpuInferencePool(srv.gpu_pool, det_pose_backend=ScriptedDetBackend())
+    mgr = SessionManager(srv, calibration_store=cal, gpu_pool=pool)
+    try:
+        face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
+        mgr.gallery_manager.register(
+            tenant_id="default", face_id="u1", name="张三", crops_bgr=[face_img, face_img]
+        )
+
+        img = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+        async def _run():
+            sess = mgr.get_or_create("r_gate")
+            # Frames 1 & 2 (t=1000, 1050): unknown -> MUST run FaceReID until 2 votes confirm 张三
+            r1 = await sess.process_frame(StereoFrame("r_gate", 1, 1000, 1005, img, img))
+            r2 = await sess.process_frame(StereoFrame("r_gate", 2, 1050, 1055, img, img))
+            assert r1.snapshot.people[0].identity_state == "pending"
+            assert r2.snapshot.people[0].name == "张三"
+            assert r2.snapshot.people[0].identity_state == "identified"
+            assert sess.state_snapshot()["face_reid_runs"] == 2
+            assert sess.state_snapshot()["face_reid_skips"] == 0
+
+            # Frames 3..5 (t=1100, 1150, 1200): stably identified within 1000ms -> MUST skip FaceReID!
+            for fid, ts in ((3, 1100), (4, 1150), (5, 1200)):
+                res = await sess.process_frame(StereoFrame("r_gate", fid, ts, ts + 5, img, img))
+                assert res.snapshot.people[0].name == "张三"
+                assert res.snapshot.people[0].identity_state == "identified"
+            assert sess.state_snapshot()["face_reid_runs"] == 2
+            assert sess.state_snapshot()["face_reid_skips"] == 3
+
+            # Frame 6 (t=2100): >= 1000ms since last run -> periodic refresh triggers FaceReID!
+            r6 = await sess.process_frame(StereoFrame("r_gate", 6, 2100, 2105, img, img))
+            assert r6.snapshot.people[0].name == "张三"
+            assert sess.state_snapshot()["face_reid_runs"] == 3
+            assert sess.state_snapshot()["face_reid_skips"] == 3
+
+            # Frame 7 (t=2150): newcomer enters inside refresh window -> wakes FaceReID immediately!
+            boxes_mode["two"] = True
+            r7 = await sess.process_frame(StereoFrame("r_gate", 7, 2150, 2155, img, img))
+            assert len(r7.snapshot.people) == 2
+            assert sess.state_snapshot()["face_reid_runs"] == 4
+            assert sess.state_snapshot()["face_reid_skips"] == 3
+
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
+
+
+def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_path) -> None:
+    from vision_v3.config import (
+        GalleryConfig,
+        LiveCalibrationStore,
+        SemanticVlmConfig,
+        ServerConfig,
+        ServiceConfig,
+        StereoDepthPoolConfig,
+    )
+    from vision_v3.session.manager import SessionManager
+
+    srv = ServerConfig(
+        service=ServiceConfig(clock_log_path=None),
+        gpu_pool=GpuPoolConfig(
+            stereo_depth=StereoDepthPoolConfig(target_hz=4.0, async_stereo=True),
+        ),
+        semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
+        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+    )
+    mgr = SessionManager(srv, calibration_store=LiveCalibrationStore())
+    try:
+        img = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+        async def _run():
+            sess = mgr.get_or_create("r_async")
+            # Frame 1 (ts=2000 >= min_event_interval_ms): sync stereo gives immediate 3D depth,
+            # while scene_change semantic runs async in background (semantic_ms==0)
+            r1 = await sess.process_frame(StereoFrame("r_async", 1, 2000, 2005, img, img))
+            assert r1.snapshot.depth_map_m is not None
+            assert r1.clock_record["stages"]["semantic_ms"] == 0.0
+            # Frame 2 (after stereo interval >= 250ms): schedules background stereo without blocking
+            r2 = await sess.process_frame(StereoFrame("r_async", 2, 2300, 2305, img, img))
+            assert r2.snapshot.depth_map_m is not None
+            await asyncio.sleep(0.05)
+            assert sess.state_snapshot()["latest_feedback"] is not None
+            assert mgr.gpu_pool.stats()["stereo_depth"]["total_items"] == 2
+            assert mgr.remove("r_async") is True
+
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
