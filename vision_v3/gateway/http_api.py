@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import io
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import numpy as np
@@ -50,12 +52,24 @@ def _decode_jpeg_b64_to_bgr(data_b64: str) -> np.ndarray:
 
 def create_app(manager: SessionManager | None = None) -> FastAPI:
     mgr = manager or SessionManager()
-    app = FastAPI(title="Robot Vision V3 Cloud Service", version="3.0.0-alpha.1")
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await mgr.aclose()
+
+    app = FastAPI(title="Robot Vision V3 Cloud Service", version="3.0.0-alpha.1", lifespan=_lifespan)
     app.state.manager = mgr
 
     @app.get("/health")
     def health() -> dict[str, Any]:
         return mgr.health()
+
+    @app.get("/api/v3/health/vlm")
+    async def health_vlm() -> dict[str, Any]:
+        return await mgr.semantic_service.health_check()
 
     @app.get("/api/v3/schemas")
     def schemas() -> dict[str, Any]:

@@ -17,7 +17,9 @@ from vision_v3.core.types import Box, Person3D
 
 MARK_BGR = (255, 0, 255)
 SENTENCE_ENDS = "。！？；!?"
-_TAG = re.compile(r"[【\[〔［]\s*(?:P)?(\d{1,2})\s*[】\]〕］]")
+_TAG = re.compile(
+    r"[【\[〔［]\s*(?:P)?(\d{1,2})\s*[】\]〕］]|(?<![A-Za-z0-9_])P(\d{1,2})(?![A-Za-z0-9_])"
+)
 _MARKUP = re.compile(r"[*#`]+")
 _BULLET = re.compile(r"^\s*(?:[-•·]|\d+[.、)）])\s*")
 
@@ -82,15 +84,57 @@ def choose_marks(
     ]
 
 
+def _draw_marks_pil(image_bgr: np.ndarray, marks: list[Mark]) -> np.ndarray:
+    """Draw numbered Set-of-Mark boxes via Pillow (supports BGR, BGRA, and 2D grayscale)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    if image_bgr.ndim == 3 and image_bgr.shape[2] >= 3:
+        rgb = image_bgr[:, :, :3][:, :, ::-1]
+    elif image_bgr.ndim == 3 and image_bgr.shape[2] == 1:
+        rgb = image_bgr[:, :, 0]
+    else:
+        rgb = image_bgr
+    pil_img = Image.fromarray(np.ascontiguousarray(rgb)).convert("RGB")
+    draw = ImageDraw.Draw(pil_img)
+    width = pil_img.width
+    thickness = max(2, round(width / 640))
+    pad = thickness + 2
+    font_size = max(14, round(width / 42))
+    try:
+        font = ImageFont.load_default(size=font_size)
+    except TypeError:  # pragma: no cover - Pillow < 10.1 fallback
+        font = ImageFont.load_default()
+    mark_rgb = (MARK_BGR[2], MARK_BGR[1], MARK_BGR[0])
+    for mark in marks:
+        b = mark.box.to_int()
+        x1, y1, x2, y2 = b["x1"], b["y1"], b["x2"], b["y2"]
+        draw.rectangle([x1, y1, x2, y2], outline=mark_rgb, width=thickness)
+        label = f"P{mark.number}"
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw = max(1, int(bbox[2] - bbox[0]))
+        th = max(1, int(bbox[3] - bbox[1]))
+        top = y1 - th - 2 * pad
+        if top < 0:
+            top = y1
+        draw.rectangle([x1, top, x1 + tw + 2 * pad, top + th + 2 * pad], fill=mark_rgb)
+        draw.text((x1 + pad - bbox[0], top + pad - bbox[1]), label, fill=(255, 255, 255), font=font)
+    return np.asarray(pil_img, dtype=np.uint8)[:, :, ::-1].copy()
+
+
 def draw_marks(image_bgr: np.ndarray, marks: list[Mark]) -> np.ndarray:
-    """Draw numbered Set-of-Mark boxes onto a copy of ``image_bgr``."""
+    """Draw numbered Set-of-Mark boxes onto a copy of ``image_bgr`` (cv2 with PIL fallback)."""
     if not marks:
         return image_bgr
     try:
         import cv2
     except ImportError:
-        return image_bgr.copy()
-    canvas = image_bgr.copy()
+        return _draw_marks_pil(image_bgr, marks)
+    if image_bgr.ndim == 2:
+        canvas = cv2.cvtColor(image_bgr, cv2.COLOR_GRAY2BGR)
+    elif image_bgr.ndim == 3 and image_bgr.shape[2] == 1:
+        canvas = cv2.cvtColor(image_bgr[:, :, 0], cv2.COLOR_GRAY2BGR)
+    else:
+        canvas = image_bgr.copy()
     width = canvas.shape[1]
     thickness = max(2, round(width / 640))
     scale = max(0.5, width / 1800)
@@ -119,16 +163,26 @@ def draw_marks(image_bgr: np.ndarray, marks: list[Mark]) -> np.ndarray:
 
 
 def bind_names(text: str, marks: list[Mark]) -> tuple[str, set[int]]:
-    """Replace ``【1】`` / ``[P1]`` tags with local names on first mention; drop unknown tags."""
+    """Replace ``【1】`` / ``[P1]`` / bare ``P1`` tags with local names on first mention."""
     names = {m.number: m.name for m in marks if m.name}
     used: set[int] = set()
 
     def replace(match: re.Match[str]) -> str:
-        num = int(match.group(1))
-        if num in names and num not in used:
+        bracketed = match.group(1)
+        if bracketed is not None:
+            num = int(bracketed)
+            if num in names and num not in used:
+                used.add(num)
+                return f"（{names[num]}）"
+            return ""
+        # Standalone bare P1/P2 token: only replace known named marks so unrelated codes (e.g. P50) stay intact.
+        num = int(match.group(2))
+        if num not in names:
+            return match.group(0)
+        if num not in used:
             used.add(num)
             return f"（{names[num]}）"
-        return ""
+        return names[num]
 
     return _TAG.sub(replace, text or ""), used
 

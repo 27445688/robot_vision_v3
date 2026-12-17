@@ -1,0 +1,132 @@
+{
+  "timestamp": "2026-12-17 17:28:37",
+  "base_url": "http://127.0.0.1:30000/v1",
+  "model": "Qwen3.5-9B",
+  "stream": true,
+  "unique_frames": false,
+  "response_format_json": true,
+  "max_tokens": 192,
+  "image_path": "benchmarks/assets/desktop_two_people.jpg",
+  "marked_preview_path": "benchmarks\\results\\marked_input_768px.jpg",
+  "health_check": {
+    "ok": true,
+    "base_url": "http://127.0.0.1:30000/v1",
+    "model": "Qwen3.5-9B",
+    "available_models": [
+      "Qwen3.5-9B"
+    ],
+    "model_matched": true,
+    "transport": "httpx",
+    "latency_ms": 100.736,
+    "error": null
+  },
+  "levels": [
+    {
+      "concurrency": 8,
+      "total_requests": 16,
+      "succeeded": 16,
+      "failed": 0,
+      "elapsed_s": 5.135,
+      "aggregate_qps": 3.12,
+      "ttft_ms": {
+        "p50": 542.01,
+        "p95": 1334.76,
+        "p99": 1334.76,
+        "avg": 747.03
+      },
+      "e2e_ms": {
+        "p50": 2306.98,
+        "p95": 3414.5,
+        "p99": 3414.5,
+        "avg": 2482.62
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 0.75,
+        "person_emotions_complete_rate": 1.0
+      },
+      "resources": {
+        "samples": 27,
+        "vram_peak_mib": 11937.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 20670.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 51.5,
+        "gpu_util_max_pct": 90.0,
+        "power_max_w": 362.5,
+        "ram_used_peak_gib": 24.1,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 71.9
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 16,
+      "total_requests": 32,
+      "succeeded": 32,
+      "failed": 0,
+      "elapsed_s": 9.201,
+      "aggregate_qps": 3.48,
+      "ttft_ms": {
+        "p50": 976.04,
+        "p95": 2440.86,
+        "p99": 2462.72,
+        "avg": 1297.05
+      },
+      "e2e_ms": {
+        "p50": 4279.19,
+        "p95": 6610.1,
+        "p99": 6626.74,
+        "avg": 4461.4
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 0.75,
+        "person_emotions_complete_rate": 1.0
+      },
+      "resources": {
+        "samples": 48,
+        "vram_peak_mib": 11930.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 20677.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 37.9,
+        "gpu_util_max_pct": 79.0,
+        "power_max_w": 334.1,
+        "ram_used_peak_gib": 24.41,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 71.59
+      },
+      "errors": []
+    }
+  ],
+  "sample_outputs": [
+    {
+      "scenario": "wave_greet",
+      "ttft_ms": 1206.183,
+      "latency_ms": 2280.141,
+      "bound_answer": "你好！很高兴见到你。",
+      "raw_json": "{\n  \"semantic_answer\": \"你好！很高兴见到你。\",\n  \"scene_summary\": \"P1 在桌前挥手向机器人打招呼，P2 坐在旁边微笑着注视。\",\n  \"emotion\": \"happy\",\n  \"person_emotions\": {\n    \"P1\": \"happy\",\n    \"P2\": \"happy\"\n  }\n}"
+    },
+    {
+      "scenario": "wave_greet",
+      "ttft_ms": 1301.073,
+      "latency_ms": 2593.455,
+      "bound_answer": "你好！很高兴见到你。",
+      "raw_json": "{\n  \"semantic_answer\": \"你好！很高兴见到你。\",\n  \"scene_summary\": \"P1 和 P2 坐在明亮的室内桌前，P1 正挥手向机器人打招呼，P2 微笑着注视前方。\",\n  \"emotion\": \"happy\",\n  \"person_emotions\": {\n    \"P1\": \"happy\",\n    \"P2\": \"happy\"\n  }\n}"
+    },
+    {
+      "scenario": "multi_asr",
+      "ttft_ms": 1207.906,
+      "latency_ms": 2750.529,
+      "bound_answer": "P1（张三）正在挥手，而P2（李四）看起来更专注。",
+      "raw_json": "{\n  \"semantic_answer\": \"P1【1】正在挥手，而P2【2】看起来更专注。\",\n  \"scene_summary\": \"P1在左侧挥手微笑，P2在右侧安静注视前方，两人均位于明亮的室内桌前。\",\n  \"emotion\": \"happy\",\n  \"person_emotions\": {\n    \"P1\": \"happy\",\n    \"P2\": \"neutral\"\n  }\n}"
+    }
+  ]
+}

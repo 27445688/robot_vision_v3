@@ -1,0 +1,80 @@
+{
+  "service": {
+    "host": "0.0.0.0",
+    "port": 8780,
+    "max_concurrent_robots": 32,
+    "session_idle_timeout_s": 300.0,
+    "clock_log_path": "runtime_state/clock_metrics.jsonl"
+  },
+  "gpu_pool": {
+    "det_pose": {
+      "backend": "fake",
+      "detector_kind": "rf_detr",
+      "detector_model": "models/rf_detr_small_fp16.engine",
+      "pose_model": "models/rtmw_l_133_fp16.engine",
+      "batch_buckets": [1, 4, 8, 16],
+      "max_wait_ms": 6.0,
+      "max_queue_size": 128,
+      "max_people_per_frame": 16
+    },
+    "face_reid": {
+      "backend": "fake",
+      "face_detector_model": "models/scrfd_10g_fp16.engine",
+      "face_recog_model": "models/arcface_r100_fp16.engine",
+      "reid_model": "models/osnet_ain_x1_0_fp16.engine",
+      "batch_buckets": [1, 4, 8, 16, 32],
+      "max_wait_ms": 6.0,
+      "max_queue_size": 256
+    },
+    "stereo_depth": {
+      "backend": "fake",
+      "model": "models/fast_foundation_stereo_480x270_fp16.engine",
+      "target_hz": 8.0,
+      "input_width": 480,
+      "input_height": 270,
+      "batch_buckets": [1, 4, 8],
+      "max_wait_ms": 10.0,
+      "max_queue_size": 64
+    }
+  },
+  "semantic_vlm": {
+    "provider": "llama_cpp",
+    "base_url": "http://127.0.0.1:30000/v1",
+    "model": "Qwen3.5-9B",
+    "api_key_env": "VLM_API_KEY",
+    "timeout_s": 5.0,
+    "max_image_edge": 768,
+    "jpeg_quality": 78,
+    "max_marks": 6,
+    "privacy_mask_names": true,
+    "max_concurrency": 10,
+    "max_tokens": 160,
+    "temperature": 0.0,
+    "enable_thinking": false,
+    "response_format_json": true,
+    "stream": true,
+    "use_httpx": true,
+    "extra_body": {
+      "cache_prompt": true
+    },
+    "fallback_provider": null,
+    "fallback_base_url": null,
+    "fallback_model": null,
+    "fallback_api_key_env": "DASHSCOPE_API_KEY"
+  },
+  "gallery": {
+    "root": "data/galleries",
+    "state_root": "runtime_state/galleries",
+    "default_tenant": "default",
+    "embedding_model": "arcface_r100",
+    "registration_samples": 12,
+    "registration_timeout_ms": 120000,
+    "registration_idle_timeout_ms": 30000,
+    "registration_index_timeout_ms": 60000
+  },
+  "compat_v2": {
+    "enabled": true,
+    "allow_identity_in_facts": false,
+    "people_ttl_ms": 500
+  }
+}

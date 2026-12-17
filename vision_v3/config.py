@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -82,7 +82,7 @@ class GpuPoolConfig(StrictModel):
 
 
 class SemanticVlmConfig(StrictModel):
-    provider: Literal["sglang", "vllm", "openai_compat", "fake"] = "sglang"
+    provider: Literal["sglang", "vllm", "llama_cpp", "openai_compat", "fake"] = "sglang"
     base_url: str = "http://127.0.0.1:30000/v1"
     model: str = "Qwen/Qwen3-VL-4B-Instruct-FP8"
     api_key_env: str = "VLM_API_KEY"
@@ -91,6 +91,14 @@ class SemanticVlmConfig(StrictModel):
     jpeg_quality: int = Field(default=78, ge=30, le=95)
     max_marks: int = Field(default=6, ge=1, le=16)
     privacy_mask_names: bool = True
+    max_concurrency: int = Field(default=16, ge=1, le=256)
+    max_tokens: int = Field(default=256, ge=16, le=4096)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    enable_thinking: bool = False
+    response_format_json: bool = True
+    stream: bool = False
+    use_httpx: bool = True
+    extra_body: dict[str, Any] = Field(default_factory=dict)
     fallback_provider: str | None = "dashscope"
     fallback_base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     fallback_model: str | None = "qwen3.8-flash"
