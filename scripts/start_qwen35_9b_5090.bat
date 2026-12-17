@@ -37,7 +37,7 @@ if /I "%MODE%"=="mode_b" (
 )
 
 set "EXTRA_ARGS="
-if not "%API_KEY%"=="" set "EXTRA_ARGS=%EXTRA_ARGS% --api-key %API_KEY%"
+if not "!API_KEY!"=="" set "EXTRA_ARGS=!EXTRA_ARGS! --api-key "!API_KEY!""
 if /I "%REASONING_MODE%"=="off" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --reasoning off --reasoning-budget 0"
 ) else (

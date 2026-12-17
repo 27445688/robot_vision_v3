@@ -110,3 +110,8 @@ class SessionManager:
     def close(self) -> None:
         self.gpu_pool.close()
         self.gallery_manager.close()
+
+    async def aclose(self) -> None:
+        """Async teardown closing pooled VLM HTTP clients before sync resource cleanup."""
+        await self.semantic_service.aclose()
+        self.close()

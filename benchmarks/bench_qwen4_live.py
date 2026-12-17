@@ -185,7 +185,7 @@ def _load_or_build_test_scene(image_path: Path) -> tuple[np.ndarray, list[Mark]]
         position_3d=Vec3(-0.28, 0.0, 0.90),
         body_azimuth_deg=17.0,
         head_pose=HeadPose(4.0, 0.0, 0.0, True, 0.95),
-        gestures=["wave"],
+        gestures=["waving"],
         held_objects=["cup"],
         name="张三",
         identity_state="identified",

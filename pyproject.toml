@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "robot-vision-v3"
 version = "0.1.0"
-description = "Cloud RTX 4090 multi-robot pure-vision 3D social perception, DOA+ASR attention, and unified VLM semantic service."
+description = "Cloud RTX 5090 / 4090 multi-robot pure-vision 3D social perception, DOA+ASR attention, and unified VLM semantic service."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.7.0",
     "fastapi>=0.115.0",
     "pillow>=10.0.0",
+    "httpx>=0.27.0",
 ]
 
 [project.optional-dependencies]
@@ -21,7 +22,6 @@ vision = [
 ]
 serve = [
     "uvicorn[standard]>=0.30.0",
-    "httpx>=0.27.0",
     "websockets>=13.0",
 ]
 gpu = [

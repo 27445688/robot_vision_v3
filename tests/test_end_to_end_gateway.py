@@ -72,6 +72,7 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         dir_ep = _route_endpoint(app, "/api/v3/brain/directive", "POST")
         cal_ep = _route_endpoint(app, "/api/v3/calibration", "PATCH")
         health_ep = _route_endpoint(app, "/health", "GET")
+        health_vlm_ep = _route_endpoint(app, "/api/v3/health/vlm", "GET")
 
         # 1. Hot-reload calibration threshold without rebuilding GPU engines
         cal_resp = cal_ep({"identity": {"face_min_votes": 1, "face_vote_window": 2}})
@@ -153,13 +154,17 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         )
         assert dir_resp["ok"] is True and dir_resp["feedback"]["request_id"] == "req_ask_1"
 
-        # 6. Health & 6-stage clock metrics populated
+        # 6. Health, VLM readiness probe & 6-stage clock metrics populated
         health = health_ep()
         assert health["status"] == "ok"
         assert health["active_robots"] == 1
         assert health["clock_summary"]["total_ms"]["count"] >= 2
+
+        vlm_health = asyncio.run(health_vlm_ep())
+        assert vlm_health["ok"] is True
+        assert vlm_health["transport"] == "fake"
     finally:
-        mgr.close()
+        asyncio.run(mgr.aclose())
 
 
 def test_offline_multi_robot_concurrency_benchmark() -> None:

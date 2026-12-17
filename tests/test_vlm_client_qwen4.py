@@ -16,7 +16,8 @@ import pytest
 from pydantic import ValidationError
 
 from vision_v3.config import SemanticVlmConfig, load_server_config
-from vision_v3.semantic.vlm_client import OpenAICompatVlmClient, _try_parse_json
+from vision_v3.semantic import vlm_client as vlm_client_mod
+from vision_v3.semantic.vlm_client import OpenAICompatVlmClient, _parse_sse_delta_content, _try_parse_json
 
 
 class _MockOpenAIState:
@@ -107,7 +108,9 @@ def test_5090_qwen4_config_strict_validation() -> None:
     cfg = load_server_config(root / "config/server.5090_qwen4.json")
     assert cfg.semantic_vlm.provider == "llama_cpp"
     assert cfg.semantic_vlm.model == "Qwen4-35B-A3B"
-    assert cfg.semantic_vlm.max_concurrency == 16
+    assert cfg.semantic_vlm.max_concurrency == 6
+    assert cfg.semantic_vlm.timeout_s == 6.0
+    assert cfg.semantic_vlm.max_tokens == 160
     assert cfg.semantic_vlm.enable_thinking is False
     assert cfg.semantic_vlm.response_format_json is True
     assert cfg.semantic_vlm.stream is True
@@ -115,6 +118,8 @@ def test_5090_qwen4_config_strict_validation() -> None:
     cfg35 = load_server_config(root / "config/server.5090_qwen35_9b.json")
     assert cfg35.semantic_vlm.provider == "llama_cpp"
     assert cfg35.semantic_vlm.model == "Qwen3.5-9B"
+    assert cfg35.semantic_vlm.max_concurrency == 10
+    assert cfg35.semantic_vlm.max_tokens == 160
     assert cfg35.semantic_vlm.enable_thinking is False
     assert cfg35.semantic_vlm.response_format_json is True
 
@@ -134,6 +139,7 @@ def test_openai_compat_vlm_client_httpx_pool_backpressure_streaming_and_health()
     state = _MockOpenAIState(delay_s=0.06)
     server, base_url = _start_mock_server(state)
     img = np.full((240, 320, 3), 100, dtype=np.uint8)
+    has_httpx = vlm_client_mod.httpx is not None
     try:
         cfg = SemanticVlmConfig(
             provider="llama_cpp",
@@ -156,7 +162,7 @@ def test_openai_compat_vlm_client_httpx_pool_backpressure_streaming_and_health()
                 hc = await client.health_check()
                 assert hc["ok"] is True
                 assert hc["model_matched"] is True
-                assert hc["transport"] == "httpx"
+                assert hc["transport"] == ("httpx" if has_httpx else "urllib")
 
                 # Fire 9 concurrent requests while max_concurrency=3 -> backpressure caps in-flight <= 3
                 resps = await asyncio.gather(
@@ -169,7 +175,8 @@ def test_openai_compat_vlm_client_httpx_pool_backpressure_streaming_and_health()
                 for r in resps:
                     assert r.structured is not None
                     assert r.structured["emotion"] == "happy"
-                    assert r.ttft_ms is not None and r.ttft_ms > 0.0
+                    if has_httpx:
+                        assert r.ttft_ms is not None and r.ttft_ms > 0.0
             finally:
                 await client.aclose()
 
@@ -180,7 +187,7 @@ def test_openai_compat_vlm_client_httpx_pool_backpressure_streaming_and_health()
         assert body0["chat_template_kwargs"] == {"enable_thinking": False}
         assert body0["response_format"] == {"type": "json_object"}
         assert body0["cache_prompt"] is True
-        assert body0["stream"] is True
+        assert body0["stream"] is has_httpx
 
         # Verify urllib zero-dependency fallback path & missing model health_check
         state.models = ["Other-Model"]
@@ -199,3 +206,92 @@ def test_openai_compat_vlm_client_httpx_pool_backpressure_streaming_and_health()
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_httpx_streaming_sse_parsing_and_total_deadline() -> None:
+    """Verify SSE delta extraction, TTFT capture, and hard total deadline without requiring httpx."""
+    assert _parse_sse_delta_content("") is None
+    assert _parse_sse_delta_content("data: [DONE]") is None
+    assert _parse_sse_delta_content("data: not-json") is None
+    assert _parse_sse_delta_content('data: {"choices":[{"delta":{"content":"你好"}}]}') == "你好"
+
+    closed_flag = False
+
+    class _FakeStreamResp:
+        def __init__(self, lines: list[str], delay_per_line_s: float) -> None:
+            self._lines = lines
+            self._delay = delay_per_line_s
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self):
+            for line in self._lines:
+                await asyncio.sleep(self._delay)
+                yield line
+
+    class _FakeStreamCtx:
+        def __init__(self, resp: _FakeStreamResp) -> None:
+            self._resp = resp
+
+        async def __aenter__(self) -> _FakeStreamResp:
+            return self._resp
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            nonlocal closed_flag
+            closed_flag = True
+
+    class _FakeAsyncClient:
+        def __init__(self, lines: list[str], delay_per_line_s: float) -> None:
+            self._lines = lines
+            self._delay = delay_per_line_s
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> _FakeStreamCtx:
+            return _FakeStreamCtx(_FakeStreamResp(self._lines, self._delay))
+
+    cfg = SemanticVlmConfig(provider="llama_cpp", model="Qwen4-35B-A3B", stream=True, timeout_s=1.0)
+    client = OpenAICompatVlmClient(cfg)
+
+    fast_lines = [
+        'data: {"choices":[{"delta":{"content":"{\\"emotion\\":"}}]}',
+        'data: {"choices":[{"delta":{"content":"\\"happy\\"}"}}]}',
+        "data: [DONE]",
+    ]
+
+    async def run_fast_and_slow() -> None:
+        text, ttft_ms = await client._call_endpoint_httpx(
+            _FakeAsyncClient(fast_lines, delay_per_line_s=0.005),
+            base_url=cfg.base_url,
+            model=cfg.model,
+            api_key="",
+            image_b64="AAAA",
+            system_prompt="SYS",
+            user_prompt="USER",
+            timeout_s=1.0,
+            stream=True,
+        )
+        assert text == '{"emotion":"happy"}'
+        assert ttft_ms is not None and ttft_ms >= 0.0
+
+        # Slow-drip stream: 10 chunks x 40ms = 400ms total; hard deadline 0.09s must cancel & close cleanly.
+        nonlocal closed_flag
+        closed_flag = False
+        slow_lines = ['data: {"choices":[{"delta":{"content":"x"}}]}'] * 10
+        t0 = time.perf_counter()
+        with pytest.raises(TimeoutError):
+            await client._call_endpoint_httpx(
+                _FakeAsyncClient(slow_lines, delay_per_line_s=0.04),
+                base_url=cfg.base_url,
+                model=cfg.model,
+                api_key="",
+                image_b64="AAAA",
+                system_prompt="SYS",
+                user_prompt="USER",
+                timeout_s=0.09,
+                stream=True,
+            )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.30
+        assert closed_flag is True
+
+    asyncio.run(run_fast_and_slow())

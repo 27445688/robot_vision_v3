@@ -11,8 +11,8 @@ from vision_v3.config import HostCalibrationConfig, RobotProfile, SemanticVlmCon
 from vision_v3.contracts.messages import AsrEvent
 from vision_v3.core.types import Box, HeadPose, LipActivity, Person3D, StereoFrame, Vec3, WorldSnapshot
 from vision_v3.semantic.decider import HybridSocialDecider, addressed_to_robot, deictic_target
-from vision_v3.semantic.marks import bind_names, choose_marks
-from vision_v3.semantic.service import UnifiedSemanticService
+from vision_v3.semantic.marks import Mark, _draw_marks_pil, bind_names, choose_marks
+from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
 from vision_v3.semantic.vlm_client import FakeVlmClient
 
 
@@ -105,3 +105,38 @@ def test_set_of_mark_hides_names_from_vlm_and_binds_locally_with_fallback() -> N
     bound, used = bind_names("【1】看着杯子，【1】又笑了，【9】不存在。", marks)
     assert bound == "（张三）看着杯子，又笑了，不存在。"
     assert used == {1}
+
+    # Bare P1/P2 tokens bind cleanly without corrupting unrelated model codes (P50/MP10) or unnamed marks
+    bound_bare, used_bare = bind_names("画面中P1正在挥手，P2在微笑，P1拿着华为P50手机和MP10。", marks)
+    assert bound_bare == "画面中（张三）正在挥手，（李四）在微笑，张三拿着华为P50手机和MP10。"
+    assert used_bare == {1, 2}
+
+    bound_dedup, used_dedup = bind_names("P1【1】正看着机器人。", marks)
+    assert bound_dedup == "（张三）正看着机器人。"
+    assert used_dedup == {1}
+
+    unnamed_marks = [Mark(number=1, person_id="p1", name=None, box=Box(10, 10, 80, 120), side="画面左边")]
+    bound_unnamed, used_unnamed = bind_names("P1在看书，【1】也在看。", unnamed_marks)
+    assert bound_unnamed == "P1在看书，也在看。"
+    assert used_unnamed == set()
+
+    # Compact single-line JSON instruction is present in static system prompt
+    assert "单行紧凑 JSON" in SYSTEM_PROMPT_V3
+
+
+def test_draw_marks_pil_fallback_handles_bgr_and_grayscale() -> None:
+    snap, _p1, _p2 = _make_scene()
+    marks = choose_marks(snap.people, 640, 480)
+
+    bgr = np.full((480, 640, 3), 120, dtype=np.uint8)
+    out_bgr = _draw_marks_pil(bgr, marks)
+    assert out_bgr.shape == (480, 640, 3)
+    assert out_bgr.dtype == np.uint8
+    assert not np.array_equal(out_bgr, bgr)
+
+    gray = np.full((480, 640), 120, dtype=np.uint8)
+    out_gray = _draw_marks_pil(gray, marks)
+    assert out_gray.shape == (480, 640, 3)
+    assert out_gray.dtype == np.uint8
+    # Purple mark box (BGR = 255, 0, 255) should be rendered cleanly onto converted RGB canvas
+    assert np.any((out_gray[:, :, 0] == 255) & (out_gray[:, :, 1] == 0) & (out_gray[:, :, 2] == 255))

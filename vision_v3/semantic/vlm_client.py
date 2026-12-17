@@ -108,6 +108,25 @@ def _extract_choice_content(payload: dict[str, Any]) -> str:
     return str(content)
 
 
+def _parse_sse_delta_content(line: str) -> str | None:
+    """Extract incremental delta text from a single OpenAI SSE ``data:`` line."""
+    if not line or not line.startswith("data:"):
+        return None
+    data_str = line[5:].strip()
+    if not data_str or data_str == "[DONE]":
+        return None
+    try:
+        event = json.loads(data_str)
+    except json.JSONDecodeError:
+        return None
+    choices = event.get("choices") or []
+    if not choices:
+        return None
+    delta = choices[0].get("delta") or {}
+    piece = delta.get("content")
+    return str(piece) if piece else None
+
+
 class OpenAICompatVlmClient:
     """High-concurrency thin client for llama.cpp / SGLang / vLLM with optional cloud fallback."""
 
@@ -266,41 +285,34 @@ class OpenAICompatVlmClient:
         headers = self._build_headers(api_key)
         t_req = time.perf_counter()
 
-        if not stream:
-            resp = await client.post(url, json=body, headers=headers, timeout=timeout_s)
-            resp.raise_for_status()
-            return _extract_choice_content(resp.json()), None
+        async def _do_request() -> tuple[str, float | None]:
+            if not stream:
+                resp = await client.post(url, json=body, headers=headers, timeout=timeout_s)
+                resp.raise_for_status()
+                return _extract_choice_content(resp.json()), None
 
-        chunks: list[str] = []
-        ttft_ms: float | None = None
-        async with client.stream("POST", url, json=body, headers=headers, timeout=timeout_s) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if not data_str or data_str == "[DONE]":
-                    continue
-                try:
-                    event = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                choices = event.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                piece = delta.get("content")
-                if piece:
-                    if ttft_ms is None:
-                        ttft_ms = round((time.perf_counter() - t_req) * 1000.0, 3)
-                    chunks.append(str(piece))
-        return "".join(chunks), ttft_ms
+            chunks: list[str] = []
+            ttft_ms: float | None = None
+            async with client.stream("POST", url, json=body, headers=headers, timeout=timeout_s) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    piece = _parse_sse_delta_content(line)
+                    if piece:
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - t_req) * 1000.0, 3)
+                        chunks.append(piece)
+            return "".join(chunks), ttft_ms
+
+        return await asyncio.wait_for(_do_request(), timeout=timeout_s)
 
     def _health_check_sync(self, url: str, api_key: str, timeout_s: float) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         req = urllib.request.Request(url, headers=headers, method="GET")
         with self._urlopen(req, url=url, timeout_s=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    async def aclose(self) -> None:
+        return None
 
     async def health_check(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Preflight check against OpenAI ``/v1/models`` to verify server & model readiness."""
@@ -450,6 +462,9 @@ class FakeVlmClient:
         self.should_fail = should_fail
         self.calls = 0
         self.last_user_prompt = ""
+
+    async def aclose(self) -> None:
+        return None
 
     async def health_check(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         return {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from vision_v3.attention.engine import AttentionDecision
 from vision_v3.config import HostCalibrationConfig, SemanticVlmConfig
@@ -24,15 +24,15 @@ from vision_v3.semantic.decider import (
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks, finish_text
 from vision_v3.semantic.vlm_client import FakeVlmClient, OpenAICompatVlmClient, VlmClient
 
-# Fixed static system prompt maximizes SGLang RadixAttention KV-cache prefix reuse across all robots!
+# Fixed static system prompt maximizes KV-cache prefix reuse across all robots!
 SYSTEM_PROMPT_V3 = (
-    "你是桌面社交陪伴机器人的视觉语义与表情分析引擎。画面中每位人物可能带有紫色编号框 P1、P2 等。"
-    "请严格输出 JSON 对象，包含四个字段："
-    "semantic_answer（针对用户当前说话内容、挥手或表情变化的精准中文回答，提到编号框人物时在首次提及后标注【数字】）、"
-    "scene_summary（一句简洁中文环境与人物状态摘要）、"
-    "emotion（当前主互动者情绪：happy/neutral/curious/surprised/sad/confused/tired 之一）、"
-    "person_emotions（对象，键为编号如 P1、P2，值为对应人物当前表情情绪词）。"
-    "不要编造画面中看不见的内容。"
+    "你是桌面社交陪伴机器人的视觉语义与表情分析引擎。画面中人物可能带有紫色编号框 P1、P2 等。"
+    "请严格输出单行紧凑 JSON 对象（不要换行、不要缩进、不要 Markdown 代码块），仅包含四个字段："
+    "semantic_answer（30字内精准中文回答，回答用户提问、挥手或表情变化；凡提及画面中带框人物，包括回答第一人称提问时，首次提及必须标注【数字】，如【1】）、"
+    "scene_summary（25字内简洁中文场景与人物摘要，涉及带框人物同样标注【数字】）、"
+    "emotion（当前主互动者情绪，仅限 happy/neutral/curious/surprised/sad/confused/tired 之一）、"
+    "person_emotions（对象，键为画面全部人物编号如 P1、P2，值为对应情绪词）。"
+    "严禁编造画面中不可见的信息。"
 )
 
 
@@ -74,6 +74,28 @@ class UnifiedSemanticService:
             self.client = OpenAICompatVlmClient(self.config)
         self.decider: Decider = decider or HybridSocialDecider()
 
+    async def health_check(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+        """Delegate readiness preflight to the underlying VLM client when supported."""
+        hc = getattr(self.client, "health_check", None)
+        if callable(hc):
+            return await hc(timeout_s=timeout_s)
+        return {
+            "ok": True,
+            "base_url": self.config.base_url,
+            "model": self.config.model,
+            "available_models": [self.config.model],
+            "model_matched": True,
+            "transport": "custom",
+            "latency_ms": 0.0,
+            "error": None,
+        }
+
+    async def aclose(self) -> None:
+        """Close underlying VLM HTTP connection pools cleanly on shutdown."""
+        closer = getattr(self.client, "aclose", None)
+        if callable(closer):
+            await closer()
+
     def _build_user_prompt(
         self,
         snapshot: WorldSnapshot,
@@ -107,7 +129,7 @@ class UnifiedSemanticService:
             lines.append(f"用户刚才说：{asr.text.strip()}")
         if events:
             lines.append("刚刚发生的3D变化事件：" + ", ".join(events[:4]))
-        lines.append("请结合以上信息输出严格 JSON。")
+        lines.append("请输出单行紧凑 JSON。")
         return "\n".join(lines)
 
     async def analyze(
