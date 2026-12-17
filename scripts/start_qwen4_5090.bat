@@ -12,9 +12,9 @@ REM   start_qwen4_5090.bat mode_a    -> Mode A (Dedicated VLM, 16 slots)
 REM   start_qwen4_5090.bat mode_b    -> Mode B (Co-located w/ Fast Layer, >=6GB VRAM free)
 REM
 REM Multi-project env overrides:
-REM   set HOST=0.0.0.0               (default 127.0.0.1; set 0.0.0.0 for LAN clients)
-REM   set PORT=30000                 (OpenAI endpoint: http://%HOST%:%PORT%/v1)
-REM   set API_KEY=sk-xxx             (optional bearer auth for shared server)
+REM   set HOST=0.0.0.0               (default 0.0.0.0 for multi-project LAN/WAN access)
+REM   set PORT=8888                  (OpenAI endpoint: http://%HOST%:%PORT%/v1)
+REM   set API_KEY=sk-xxx             (optional bearer auth; empty = no auth)
 REM   set REASONING_MODE=auto        (auto = per-request enable_thinking; off = force off)
 REM ============================================================================
 
@@ -27,8 +27,8 @@ if "%MAIN_GGUF%"=="" set "MAIN_GGUF=%MODEL_DIR%\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_X
 if "%PLE_GGUF%"=="" set "PLE_GGUF=%MODEL_DIR%\engram\Qwen4-35B-A3B-engram-Q8_0.gguf_file"
 if "%MMPROJ_GGUF%"=="" set "MMPROJ_GGUF=%MODEL_DIR%\mmproj-BF16.gguf"
 
-if "%HOST%"=="" set "HOST=127.0.0.1"
-if "%PORT%"=="" set "PORT=30000"
+if "%HOST%"=="" set "HOST=0.0.0.0"
+if "%PORT%"=="" set "PORT=8888"
 if "%MODEL_ALIAS%"=="" set "MODEL_ALIAS=Qwen4-35B-A3B"
 if "%REASONING_MODE%"=="" set "REASONING_MODE=auto"
 if "%KV_TYPE%"=="" set "KV_TYPE=q8_0"
