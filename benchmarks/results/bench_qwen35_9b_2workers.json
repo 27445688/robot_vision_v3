@@ -1,0 +1,85 @@
+{
+  "levels": [
+    {
+      "concurrency": 4,
+      "ok": 12,
+      "total": 12,
+      "qps": 1.98,
+      "ttft_p50": 402.66,
+      "ttft_p95": 556.92,
+      "e2e_p50": 1775.13,
+      "e2e_p95": 2465.42,
+      "e2e_p99": 2465.42,
+      "json_rate": 1.0,
+      "bind_rate": 0.75,
+      "pe_rate": 1.0,
+      "resources": {
+        "samples": 32,
+        "vram_peak_mib": 22640.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9967.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 88.3,
+        "gpu_util_max_pct": 100.0,
+        "power_max_w": 441.2,
+        "ram_used_peak_gib": 25.31,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 70.69
+      }
+    },
+    {
+      "concurrency": 8,
+      "ok": 16,
+      "total": 16,
+      "qps": 3.7,
+      "ttft_p50": 398.95,
+      "ttft_p95": 608.62,
+      "e2e_p50": 2041.1,
+      "e2e_p95": 2389.88,
+      "e2e_p99": 2389.88,
+      "json_rate": 1.0,
+      "bind_rate": 0.75,
+      "pe_rate": 1.0,
+      "resources": {
+        "samples": 23,
+        "vram_peak_mib": 22640.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9967.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 81.6,
+        "gpu_util_max_pct": 100.0,
+        "power_max_w": 501.5,
+        "ram_used_peak_gib": 25.5,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 70.5
+      }
+    },
+    {
+      "concurrency": 16,
+      "ok": 32,
+      "total": 32,
+      "qps": 4.97,
+      "ttft_p50": 685.47,
+      "ttft_p95": 1132.97,
+      "e2e_p50": 2983.63,
+      "e2e_p95": 3998.21,
+      "e2e_p99": 3999.38,
+      "json_rate": 1.0,
+      "bind_rate": 0.75,
+      "pe_rate": 1.0,
+      "resources": {
+        "samples": 33,
+        "vram_peak_mib": 22649.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9958.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 79.6,
+        "gpu_util_max_pct": 100.0,
+        "power_max_w": 501.5,
+        "ram_used_peak_gib": 27.23,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 68.77
+      }
+    }
+  ]
+}

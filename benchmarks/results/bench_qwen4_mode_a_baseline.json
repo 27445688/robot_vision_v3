@@ -1,0 +1,216 @@
+{
+  "timestamp": "2026-12-17 17:15:29",
+  "base_url": "http://127.0.0.1:30000/v1",
+  "model": "Qwen4-35B-A3B",
+  "stream": true,
+  "unique_frames": true,
+  "response_format_json": true,
+  "max_tokens": 192,
+  "image_path": "benchmarks/assets/desktop_two_people.jpg",
+  "marked_preview_path": "benchmarks\\results\\marked_input_768px.jpg",
+  "health_check": {
+    "ok": true,
+    "base_url": "http://127.0.0.1:30000/v1",
+    "model": "Qwen4-35B-A3B",
+    "available_models": [
+      "Qwen4-35B-A3B"
+    ],
+    "model_matched": true,
+    "transport": "httpx",
+    "latency_ms": 105.649,
+    "error": null
+  },
+  "levels": [
+    {
+      "concurrency": 1,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "elapsed_s": 6.963,
+      "aggregate_qps": 1.15,
+      "ttft_ms": {
+        "p50": 313.19,
+        "p95": 338.36,
+        "p99": 338.36,
+        "avg": 318.82
+      },
+      "e2e_ms": {
+        "p50": 855.48,
+        "p95": 984.32,
+        "p99": 984.32,
+        "avg": 869.72
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 0.75,
+        "person_emotions_complete_rate": 1.0
+      },
+      "resources": {
+        "samples": 37,
+        "vram_peak_mib": 23342.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9265.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 74.4,
+        "gpu_util_max_pct": 87.0,
+        "power_max_w": 258.6,
+        "ram_used_peak_gib": 28.19,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 67.81
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 4,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "elapsed_s": 4.35,
+      "aggregate_qps": 1.84,
+      "ttft_ms": {
+        "p50": 601.33,
+        "p95": 906.62,
+        "p99": 906.62,
+        "avg": 667.97
+      },
+      "e2e_ms": {
+        "p50": 1797.32,
+        "p95": 2756.56,
+        "p99": 2756.56,
+        "avg": 2082.48
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 0.75,
+        "person_emotions_complete_rate": 1.0
+      },
+      "resources": {
+        "samples": 23,
+        "vram_peak_mib": 23342.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9265.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 56.6,
+        "gpu_util_max_pct": 86.0,
+        "power_max_w": 285.8,
+        "ram_used_peak_gib": 29.6,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 66.4
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 8,
+      "total_requests": 16,
+      "succeeded": 16,
+      "failed": 0,
+      "elapsed_s": 7.262,
+      "aggregate_qps": 2.2,
+      "ttft_ms": {
+        "p50": 789.08,
+        "p95": 1704.59,
+        "p99": 1704.59,
+        "avg": 1069.15
+      },
+      "e2e_ms": {
+        "p50": 3353.83,
+        "p95": 5098.8,
+        "p99": 5098.8,
+        "avg": 3516.36
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 0.625,
+        "person_emotions_complete_rate": 1.0
+      },
+      "resources": {
+        "samples": 37,
+        "vram_peak_mib": 23348.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9259.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 54.8,
+        "gpu_util_max_pct": 74.0,
+        "power_max_w": 323.3,
+        "ram_used_peak_gib": 32.51,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 63.48
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 16,
+      "total_requests": 32,
+      "succeeded": 32,
+      "failed": 0,
+      "elapsed_s": 12.797,
+      "aggregate_qps": 2.5,
+      "ttft_ms": {
+        "p50": 1161.07,
+        "p95": 3150.8,
+        "p99": 3184.42,
+        "avg": 1838.62
+      },
+      "e2e_ms": {
+        "p50": 6098.07,
+        "p95": 9485.14,
+        "p99": 9697.42,
+        "avg": 6193.62
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 1.0,
+        "local_name_bind_rate": 0.6562,
+        "person_emotions_complete_rate": 1.0
+      },
+      "resources": {
+        "samples": 66,
+        "vram_peak_mib": 23358.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 9249.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 46.2,
+        "gpu_util_max_pct": 90.0,
+        "power_max_w": 383.2,
+        "ram_used_peak_gib": 36.29,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 59.7
+      },
+      "errors": []
+    }
+  ],
+  "sample_outputs": [
+    {
+      "scenario": "asr_cup",
+      "ttft_ms": 330.008,
+      "latency_ms": 855.482,
+      "bound_answer": "你手里拿的杯子是蓝灰色的，看起来非常简约好看，很有质感。",
+      "raw_json": "{\n  \"semantic_answer\": \"你手里拿的杯子是蓝灰色的，看起来非常简约好看，很有质感。\",\n  \"scene_summary\": \"在明亮的居家环境中，P1 正挥手打招呼并询问杯子颜色，P2 坐在一旁安静陪伴。\",\n  \"emotion\": \"happy\",\n  \"person_emotions\": {\n    \"P1\": \"happy\",\n    \"P2\": \"neutral\"\n  }\n}"
+    },
+    {
+      "scenario": "wave_greet",
+      "ttft_ms": 311.838,
+      "latency_ms": 784.396,
+      "bound_answer": "你好呀！我看到（张三）正在热情地跟你打招呼呢。",
+      "raw_json": "{\n  \"semantic_answer\": \"你好呀！我看到【P1】正在热情地跟你打招呼呢。\",\n  \"scene_summary\": \"一男一女坐在光线明亮的书桌前，男士正向镜头挥手致意。\",\n  \"emotion\": \"happy\",\n  \"person_emotions\": {\n    \"P1\": \"happy\",\n    \"P2\": \"neutral\"\n  }\n}"
+    },
+    {
+      "scenario": "expr_shift",
+      "ttft_ms": 323.134,
+      "latency_ms": 957.11,
+      "bound_answer": "画面中左边的男士（张三）正笑容满面地对着镜头挥手打招呼，看起来非常有活力；旁边的女士（李四）则面带温和的微笑，神态看起来知性且放松。",
+      "raw_json": "{\n  \"semantic_answer\": \"画面中左边的男士【P1】正笑容满面地对着镜头挥手打招呼，看起来非常有活力；旁边的女士【P2】则面带温和的微笑，神态看起来知性且放松。\",\n  \"scene_summary\": \"两位年轻人坐在明亮温馨的居家书桌前，男士正向镜头挥手致意，女士安静陪伴。\",\n  \"emotion\": \"happy\",\n  \"person_emotions\": {\n    \"P1\": \"happy\",\n    \"P2\": \"neutral\"\n  }\n}"
+    }
+  ]
+}

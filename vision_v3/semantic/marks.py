@@ -83,13 +83,30 @@ def choose_marks(
 
 
 def draw_marks(image_bgr: np.ndarray, marks: list[Mark]) -> np.ndarray:
-    """Draw numbered Set-of-Mark boxes onto a copy of ``image_bgr``."""
+    """Draw numbered Set-of-Mark boxes onto a copy of ``image_bgr`` (cv2 with PIL fallback)."""
     if not marks:
         return image_bgr
     try:
         import cv2
     except ImportError:
-        return image_bgr.copy()
+        from PIL import Image, ImageDraw
+
+        rgb = image_bgr[:, :, ::-1] if (image_bgr.ndim == 3 and image_bgr.shape[2] >= 3) else image_bgr
+        pil_img = Image.fromarray(np.ascontiguousarray(rgb))
+        draw = ImageDraw.Draw(pil_img)
+        width = pil_img.width
+        thickness = max(2, round(width / 640))
+        mark_rgb = (MARK_BGR[2], MARK_BGR[1], MARK_BGR[0])
+        for mark in marks:
+            b = mark.box.to_int()
+            x1, y1, x2, y2 = b["x1"], b["y1"], b["x2"], b["y2"]
+            draw.rectangle([x1, y1, x2, y2], outline=mark_rgb, width=thickness)
+            label = f"P{mark.number}"
+            tw, th = max(24, 9 * len(label)), 16
+            top = max(0, y1 - th - 4)
+            draw.rectangle([x1, top, x1 + tw + 8, top + th + 4], fill=mark_rgb)
+            draw.text((x1 + 4, top + 2), label, fill=(255, 255, 255))
+        return np.asarray(pil_img, dtype=np.uint8)[:, :, ::-1].copy()
     canvas = image_bgr.copy()
     width = canvas.shape[1]
     thickness = max(2, round(width / 640))
