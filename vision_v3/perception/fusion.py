@@ -38,7 +38,30 @@ class _TrackMemory:
     identity_confidence: float | None = None
     name_confirmed_ms: int = 0
     reid_ema: np.ndarray | None = None
+    last_face_box: Box | None = None
+    last_liveness_ok: bool = True
+    last_liveness_depth_std_m: float | None = None
     vote_history: deque[str | None] = field(default_factory=lambda: deque(maxlen=12))
+
+
+def _face_box_from_keypoints(person: Person3D) -> Box | None:
+    """Estimate a tight face box from RTMW 68-pt facial landmarks on FaceReID-skipped frames."""
+    if person.keypoints is None:
+        return None
+    f68 = person.keypoints.face68
+    valid = f68[f68[:, 2] >= 0.30]
+    if valid.shape[0] < 6:
+        return None
+    x1 = float(valid[:, 0].min())
+    y1 = float(valid[:, 1].min())
+    x2 = float(valid[:, 0].max())
+    y2 = float(valid[:, 1].max())
+    w = x2 - x1
+    h = y2 - y1
+    if w < 4.0 or h < 4.0:
+        return None
+    box = Box(x1 - w * 0.12, y1 - h * 0.22, x2 + w * 0.12, y2 + h * 0.08)
+    return box if box.is_valid() else None
 
 
 class PersonFaceReIDFusion:
@@ -51,24 +74,51 @@ class PersonFaceReIDFusion:
         self._reid_name_bank: dict[str, tuple[np.ndarray, int]] = {}  # name -> (reid_vec, last_ms)
         self._next_local_id = 1
 
-    def _assign_body_id(self, box: Box, track_id: int | None, now_ms: int) -> str:
-        if track_id is not None:
-            return f"person_{track_id}"
-        # IoU fallback when detector didn't provide a tracker id
-        best_id: str | None = None
-        best_iou = 0.35
-        for pid, mem in self._tracks.items():
-            if now_ms - mem.last_seen_ms > 2000:
+    def _assign_body_ids(self, people: list[Person3D], now_ms: int) -> None:
+        """Assign unique per-frame person IDs via explicit tracker IDs or 1-to-1 greedy IoU."""
+        used_pids: set[str] = set()
+        unassigned: list[int] = []
+        for idx, person in enumerate(people):
+            if person.body_box is None:
                 continue
-            iou = box.iou(mem.last_box)
-            if iou > best_iou:
-                best_iou = iou
-                best_id = pid
-        if best_id is not None:
-            return best_id
-        pid = f"person_{self._next_local_id}"
-        self._next_local_id += 1
-        return pid
+            if person.body_track_id is not None:
+                pid = f"person_{person.body_track_id}"
+                person.person_id = pid
+                used_pids.add(pid)
+            else:
+                unassigned.append(idx)
+
+        if unassigned:
+            pairs: list[tuple[float, int, str]] = []
+            for idx in unassigned:
+                box = people[idx].body_box
+                if box is None:
+                    continue
+                for pid, mem in self._tracks.items():
+                    if pid in used_pids or (now_ms - mem.last_seen_ms) > 2000:
+                        continue
+                    iou = box.iou(mem.last_box)
+                    if iou > 0.35:
+                        pairs.append((iou, idx, pid))
+            pairs.sort(key=lambda item: item[0], reverse=True)
+            matched_idxs: set[int] = set()
+            for _iou, idx, pid in pairs:
+                if idx in matched_idxs or pid in used_pids:
+                    continue
+                people[idx].person_id = pid
+                matched_idxs.add(idx)
+                used_pids.add(pid)
+
+            for idx in unassigned:
+                if idx in matched_idxs:
+                    continue
+                while True:
+                    pid = f"person_{self._next_local_id}"
+                    self._next_local_id += 1
+                    if pid not in used_pids and pid not in self._tracks:
+                        break
+                people[idx].person_id = pid
+                used_pids.add(pid)
 
     def _face_body_score(self, face_box: Box, body_box: Box) -> float | None:
         if not face_box.is_valid() or not body_box.is_valid():
@@ -95,12 +145,12 @@ class PersonFaceReIDFusion:
         now_ms: int,
         thresholds: IdentityThresholds,
         matcher: Callable[[np.ndarray], tuple[str | None, float, float]] | None = None,
+        face_reid_skipped: bool = False,
     ) -> list[Person3D]:
         """Match faces to bodies 1-to-1, run gallery voting, and apply ReID/turn-away hold."""
-        # 1. Normalize person_ids and ensure track memory exists
+        # 1. Normalize person_ids 1-to-1 (preventing multi-person ID collisions) and update memory
+        self._assign_body_ids(people, now_ms)
         for person in people:
-            if person.body_box is not None:
-                person.person_id = self._assign_body_id(person.body_box, person.body_track_id, now_ms)
             mem = self._tracks.get(person.person_id)
             if mem is None:
                 mem = _TrackMemory(
@@ -150,6 +200,11 @@ class PersonFaceReIDFusion:
             used_faces.add(fi)
             used_people.add(pi)
             people[pi].face = faces[fi]
+            mem = self._tracks.get(people[pi].person_id)
+            if mem is not None:
+                mem.last_face_box = faces[fi].box
+                mem.last_liveness_ok = faces[fi].liveness_ok
+                mem.last_liveness_depth_std_m = faces[fi].liveness_depth_std_m
 
         # 3. Check crowd overlap (bodies heavily overlapping cannot blindly keep unverified track-hold names)
         crowded: set[str] = set()
@@ -263,6 +318,28 @@ class PersonFaceReIDFusion:
                     person.name = None
                     person.identity_state = "unknown" if person.face else "no_face"
                     person.identity_confidence = None
+
+        # 6b. On FaceReID-skipped frames, preserve continuous face_bbox & liveness via RTMW face68
+        if face_reid_skipped:
+            for person in people:
+                if person.face is not None or person.identity_state != "identified":
+                    continue
+                mem = self._tracks.get(person.person_id)
+                if mem is None:
+                    continue
+                synth_box = _face_box_from_keypoints(person) or mem.last_face_box
+                if synth_box is not None and synth_box.is_valid():
+                    person.face = FaceObservation(
+                        box=synth_box,
+                        confidence=person.confidence,
+                        embedding=None,
+                        landmarks5=None,
+                        name=person.name,
+                        identity_state=person.identity_state,
+                        identity_confidence=person.identity_confidence,
+                        liveness_depth_std_m=mem.last_liveness_depth_std_m,
+                        liveness_ok=mem.last_liveness_ok,
+                    )
 
         # 7. Include unmatched faces (e.g., extreme close-up where only head is visible)
         for fi, face in enumerate(faces):

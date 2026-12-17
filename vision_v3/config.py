@@ -60,10 +60,10 @@ class FaceReIDPoolConfig(StrictModel):
 
 class StereoDepthPoolConfig(StrictModel):
     backend: Literal["fake", "tensorrt", "onnx", "sgbm"] = "fake"
-    model: str = "models/fast_foundation_stereo_480x270_fp16.engine"
+    model: str = "models/fast_foundation_stereo_480x256_fp16.engine"
     target_hz: float = Field(default=8.0, gt=0.0, le=60.0)
     input_width: int = Field(default=480, ge=64)
-    input_height: int = Field(default=270, ge=64)
+    input_height: int = Field(default=256, ge=64)
     batch_buckets: list[int] = Field(default_factory=lambda: [1, 4, 8])
     max_wait_ms: float = Field(default=10.0, ge=0.0, le=100.0)
     max_queue_size: int = Field(default=64, ge=1)

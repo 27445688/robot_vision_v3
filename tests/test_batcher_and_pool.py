@@ -139,11 +139,15 @@ def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcom
             assert sess.state_snapshot()["face_reid_runs"] == 2
             assert sess.state_snapshot()["face_reid_skips"] == 0
 
-            # Frames 3..5 (t=1100, 1150, 1200): stably identified within 1000ms -> MUST skip FaceReID!
+            # Frames 3..5 (t=1100, 1150, 1200): stably identified within 1000ms -> MUST skip FaceReID
+            # while keeping continuous face_bbox & legacy_face tracks via RTMW face68 (no v2 flicker)!
             for fid, ts in ((3, 1100), (4, 1150), (5, 1200)):
                 res = await sess.process_frame(StereoFrame("r_gate", fid, ts, ts + 5, img, img))
                 assert res.snapshot.people[0].name == "张三"
                 assert res.snapshot.people[0].identity_state == "identified"
+                assert res.snapshot.people[0].face is not None
+                assert len(res.compat_v2["legacy_face"]["tracks"]) == 1
+                assert res.compat_v2["vision_people"]["people"][0]["face_bbox"] is not None
             assert sess.state_snapshot()["face_reid_runs"] == 2
             assert sess.state_snapshot()["face_reid_skips"] == 3
 
@@ -174,6 +178,8 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
         ServiceConfig,
         StereoDepthPoolConfig,
     )
+    from vision_v3.semantic.service import UnifiedSemanticService
+    from vision_v3.semantic.vlm_client import FakeVlmClient
     from vision_v3.session.manager import SessionManager
 
     srv = ServerConfig(
@@ -184,23 +190,41 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
-    mgr = SessionManager(srv, calibration_store=LiveCalibrationStore())
+    slow_sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=45.0))
+    mgr = SessionManager(srv, calibration_store=LiveCalibrationStore(), semantic_service=slow_sem)
     try:
         img = np.full((240, 320, 3), 120, dtype=np.uint8)
 
         async def _run():
             sess = mgr.get_or_create("r_async")
             # Frame 1 (ts=2000 >= min_event_interval_ms): sync stereo gives immediate 3D depth,
-            # while scene_change semantic runs async in background (semantic_ms==0)
+            # while 45ms scene_change semantic runs async in background (semantic_ms==0, non-blocking)
+            t0 = time.perf_counter()
             r1 = await sess.process_frame(StereoFrame("r_async", 1, 2000, 2005, img, img))
+            assert (time.perf_counter() - t0) * 1000.0 < 40.0
             assert r1.snapshot.depth_map_m is not None
+            assert r1.feedback is None
             assert r1.clock_record["stages"]["semantic_ms"] == 0.0
+
             # Frame 2 (after stereo interval >= 250ms): schedules background stereo without blocking
             r2 = await sess.process_frame(StereoFrame("r_async", 2, 2300, 2305, img, img))
             assert r2.snapshot.depth_map_m is not None
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.08)
             assert sess.state_snapshot()["latest_feedback"] is not None
             assert mgr.gpu_pool.stats()["stereo_depth"]["total_items"] == 2
+
+            # Frame 3: drains completed async semantic feedback once into result.feedback & visualllm_v2
+            r3 = await sess.process_frame(StereoFrame("r_async", 3, 2360, 2365, img, img))
+            assert r3.feedback is not None
+            assert "visualllm_v2" in r3.compat_v2
+            assert mgr.clock_recorder.summary()["semantic_ms"]["max_ms"] >= 35.0
+
+            # Frame 4 (simulating embedded clock reset ts=100 < last_stereo_ms): stereo still refreshes
+            # and drained feedback is not re-emitted twice
+            r4 = await sess.process_frame(StereoFrame("r_async", 4, 100, 105, img, img))
+            assert r4.feedback is None
+            await asyncio.sleep(0.05)
+            assert mgr.gpu_pool.stats()["stereo_depth"]["total_items"] == 3
             assert mgr.remove("r_async") is True
 
         asyncio.run(_run())

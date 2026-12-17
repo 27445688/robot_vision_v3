@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -68,6 +68,7 @@ class RobotSession:
         calibration_store: LiveCalibrationStore,
         clock_recorder: ClockRecorder,
         compat_adapter: LegacyV2CompatAdapter | None = None,
+        on_async_feedback: Callable[[WorldSnapshot, VisionFeedback], Any] | None = None,
     ) -> None:
         self.robot_id = robot_id
         self.profile = profile
@@ -77,6 +78,7 @@ class RobotSession:
         self.calibration_store = calibration_store
         self.clock_recorder = clock_recorder
         self.compat_adapter = compat_adapter
+        self._on_async_feedback = on_async_feedback
 
         self.frame_ring: FrameRing[WorldSnapshot] = FrameRing(maxlen=32)
         self.lip_tracker = LipActivityTracker()
@@ -95,6 +97,7 @@ class RobotSession:
         self._semantic_inflight: asyncio.Task[None] | None = None
         self._last_attention: AttentionDecision | None = None
         self._last_feedback: VisionFeedback | None = None
+        self._pending_async_feedback: tuple[WorldSnapshot, VisionFeedback] | None = None
         self._last_active_mono: float = time.monotonic()
         self._frames_processed: int = 0
 
@@ -131,7 +134,7 @@ class RobotSession:
         prev_identified = [
             p
             for p in prev_snap.people
-            if p.identity_state == "identified" and p.name and p.body_box is not None
+            if p.identity_state == "identified" and p.name and p.body_box is not None and p.liveness_ok
         ]
         if len(people) > len(prev_identified):
             return True
@@ -170,7 +173,11 @@ class RobotSession:
         stereo_due = (
             frame.is_stereo
             and frame.right_bgr is not None
-            and (self._last_depth_map is None or (frame.device_ts_ms - self._last_stereo_ms) >= stereo_interval_ms)
+            and (
+                self._last_depth_map is None
+                or frame.device_ts_ms < self._last_stereo_ms
+                or (frame.device_ts_ms - self._last_stereo_ms) >= stereo_interval_ms
+            )
         )
         # First frame always awaits stereo synchronously so Frame 1 immediately has metric 3D depth;
         # steady-state frames may refresh stereo asynchronously when async_stereo=True.
@@ -184,16 +191,21 @@ class RobotSession:
                 stereo_ts = frame.device_ts_ms
 
                 async def _bg_stereo() -> None:
-                    res = await self.gpu_pool.stereo_batcher.submit(
-                        StereoDepthInput(
-                            left_bgr=left_ref,
-                            right_bgr=right_ref,
-                            fx=self.profile.stereo.fx,
-                            baseline_m=self.profile.stereo.baseline_m,
+                    try:
+                        res = await self.gpu_pool.stereo_batcher.submit(
+                            StereoDepthInput(
+                                left_bgr=left_ref,
+                                right_bgr=right_ref,
+                                fx=self.profile.stereo.fx,
+                                baseline_m=self.profile.stereo.baseline_m,
+                            )
                         )
-                    )
-                    self._last_depth_map = res.value.depth_map_m
-                    self._last_stereo_ms = stereo_ts
+                        self._last_depth_map = res.value.depth_map_m
+                        self._last_stereo_ms = stereo_ts
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        return
 
                 self._stereo_inflight = asyncio.create_task(_bg_stereo())
 
@@ -312,6 +324,7 @@ class RobotSession:
                 now_ms=frame.device_ts_ms,
                 thresholds=cal.identity,
                 matcher=lambda emb: self.gallery_manager.match(tenant, emb),
+                face_reid_skipped=(fast.face_reid is None),
             )
 
             # Update per-person temporal lip, waving, and 68-pt facial cues after stable IDs are assigned
@@ -359,6 +372,7 @@ class RobotSession:
 
         # 3. Event-driven slow semantic VLM (only runs on scene_change / heartbeat)
         feedback: VisionFeedback | None = None
+        feedback_snapshot: WorldSnapshot = snapshot
         trig = self.trigger_policy.evaluate_frame(snapshot, attention.events, thresholds=cal.semantic_trigger)
         if trig.should_run and trig.trigger is not None:
             if self.semantic_service.config.async_frame_semantic:
@@ -367,14 +381,28 @@ class RobotSession:
                     trig_kind = trig.trigger
 
                     async def _bg_semantic() -> None:
+                        bg_span = PipelineSpan(
+                            robot_id=self.robot_id,
+                            frame_id=snapshot.frame.frame_id,
+                            trigger=trig_kind,
+                        )
                         try:
-                            fb = await self.semantic_service.analyze(
-                                snapshot,
-                                attention,
-                                trigger=trig_kind,
-                                calibration=cal,
-                            )
+                            with bg_span.measure("semantic_ms"):
+                                fb = await self.semantic_service.analyze(
+                                    snapshot,
+                                    attention,
+                                    trigger=trig_kind,
+                                    calibration=cal,
+                                )
                             self._last_feedback = fb
+                            self._pending_async_feedback = (snapshot, fb)
+                            self.clock_recorder.commit(bg_span)
+                            if self._on_async_feedback is not None:
+                                maybe_coro = self._on_async_feedback(snapshot, fb)
+                                if asyncio.iscoroutine(maybe_coro):
+                                    await maybe_coro
+                        except asyncio.CancelledError:
+                            raise
                         except Exception:
                             return
 
@@ -390,6 +418,11 @@ class RobotSession:
                     self._last_feedback = feedback
         else:
             span.record("semantic_ms", 0.0)
+
+        # Drain completed background semantic feedback on the next frame without blocking fast loop
+        if feedback is None and self._pending_async_feedback is not None:
+            feedback_snapshot, feedback = self._pending_async_feedback
+            self._pending_async_feedback = None
 
         # 4. Dispatch & v2 compat projection
         compat_payloads: dict[str, Any] = {}
@@ -407,7 +440,7 @@ class RobotSession:
                 compat_payloads["legacy_face"] = self.compat_adapter.legacy_face(snapshot, attention, emotion=emo)
                 compat_payloads["legacy_gesture"] = self.compat_adapter.legacy_gesture(snapshot, attention)
                 if feedback is not None:
-                    compat_payloads["visualllm_v2"] = self.compat_adapter.visualllm_v2(snapshot, feedback)
+                    compat_payloads["visualllm_v2"] = self.compat_adapter.visualllm_v2(feedback_snapshot, feedback)
 
         self._frames_processed += 1
         clock_record = self.clock_recorder.commit(span)
@@ -484,12 +517,24 @@ class RobotSession:
         return result
 
     def cancel_background_tasks(self) -> None:
-        """Cancel any in-flight background stereo/semantic tasks on session teardown."""
+        """Cancel any in-flight background stereo/semantic tasks safely from any thread."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
         for attr in ("_stereo_inflight", "_semantic_inflight"):
             task = getattr(self, attr, None)
-            if task is not None and not task.done():
-                task.cancel()
             setattr(self, attr, None)
+            if task is None or task.done():
+                continue
+            try:
+                task_loop = task.get_loop()
+                if running_loop is task_loop:
+                    task.cancel()
+                elif not task_loop.is_closed():
+                    task_loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
 
     def state_snapshot(self) -> dict[str, Any]:
         snap = self.frame_ring.latest()

@@ -159,10 +159,17 @@ class NativeTrtRunner:
         if self._engine is None:
             raise RuntimeError(f"Failed to deserialize TensorRT engine: {self.engine_path}")
         self._context = self._engine.create_execution_context()
+        if self._context is None:
+            self._engine = None
+            self._runtime = None
+            raise RuntimeError(f"Failed to create TensorRT execution context: {self.engine_path}")
 
         self._stream = ctypes.c_void_p()
         rc = self._cudart.cudaStreamCreate(ctypes.byref(self._stream))
         if rc != 0:
+            self._context = None
+            self._engine = None
+            self._runtime = None
             raise RuntimeError(f"cudaStreamCreate failed with error {rc}")
 
         self.input_names: list[str] = []
@@ -211,9 +218,16 @@ class NativeTrtRunner:
         return ptr
 
     def _run_chunk(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        # Pin contiguous host input arrays alive until cudaStreamSynchronize completes.
+        host_refs: list[np.ndarray] = []
         for name in self.input_names:
             arr = np.ascontiguousarray(inputs[name], dtype=self._dtypes[name])
-            self._context.set_input_shape(name, tuple(arr.shape))
+            host_refs.append(arr)
+            ok_shape = self._context.set_input_shape(name, tuple(arr.shape))
+            if not ok_shape:
+                raise ValueError(
+                    f"Invalid TensorRT input shape {tuple(arr.shape)} for '{name}' in {self.engine_path.name}"
+                )
             d_ptr = self._ensure_buffer(name, arr.nbytes)
             self._context.set_tensor_address(name, d_ptr.value)
             rc = self._cudart.cudaMemcpyAsync(d_ptr, arr.ctypes.data, arr.nbytes, CUDA_MEMCPY_H2D, self._stream)
@@ -224,6 +238,10 @@ class NativeTrtRunner:
         out_ptrs: dict[str, ctypes.c_void_p] = {}
         for name in self.output_names:
             out_shape = tuple(int(d) for d in self._context.get_tensor_shape(name))
+            if any(d < 0 for d in out_shape):
+                raise RuntimeError(
+                    f"Unresolved TensorRT output shape {out_shape} for '{name}' in {self.engine_path.name}"
+                )
             out_arr = np.empty(out_shape, dtype=self._dtypes[name])
             d_ptr = self._ensure_buffer(name, out_arr.nbytes)
             self._context.set_tensor_address(name, d_ptr.value)
@@ -243,6 +261,7 @@ class NativeTrtRunner:
         rc = self._cudart.cudaStreamSynchronize(self._stream)
         if rc != 0:
             raise RuntimeError(f"cudaStreamSynchronize failed: {rc}")
+        host_refs.clear()
         return outputs
 
     def run(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -267,6 +286,11 @@ class NativeTrtRunner:
             if self._closed:
                 return
             self._closed = True
+            if self._stream.value:
+                try:
+                    self._cudart.cudaStreamSynchronize(self._stream)
+                except Exception:
+                    pass
             for ptr, _ in self._buffers.values():
                 try:
                     self._cudart.cudaFree(ptr)
@@ -279,6 +303,10 @@ class NativeTrtRunner:
                 except Exception:
                     pass
                 self._stream = ctypes.c_void_p()
+            # Release TensorRT context -> engine -> runtime in reverse creation order to reclaim VRAM immediately.
+            self._context = None
+            self._engine = None
+            self._runtime = None
 
 
 class OnnxGpuRunner:

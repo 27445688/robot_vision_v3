@@ -7,7 +7,13 @@ from pathlib import Path
 import numpy as np
 
 from vision_v3.config import load_server_config
-from vision_v3.inference.gpu_backends import COCO91_LABELS, GpuFaceReIDBackend, _l2_normalize, _nms_xyxy
+from vision_v3.inference.gpu_backends import (
+    COCO91_LABELS,
+    GpuFaceReIDBackend,
+    _l2_normalize,
+    _nms_xyxy,
+    _preprocess_osnet_crops,
+)
 from vision_v3.inference.trt_runtime import resolve_model_path
 
 
@@ -37,6 +43,17 @@ def test_gpu_backend_nms_and_l2_and_coco_labels() -> None:
     assert np.allclose(vec, np.array([0.6, 0.8], dtype=np.float32))
     assert COCO91_LABELS[1] == "person"
     assert COCO91_LABELS[47] == "cup"
+
+    # Regression: verify OSNet preprocessing subtracts RGB ImageNet means on the exact R/G/B channels
+    bgr = np.zeros((256, 128, 3), dtype=np.uint8)
+    bgr[:, :, 0] = 10   # B
+    bgr[:, :, 1] = 20   # G
+    bgr[:, :, 2] = 200  # R
+    blob = _preprocess_osnet_crops([bgr])
+    assert blob.shape == (1, 3, 256, 128)
+    assert np.isclose(blob[0, 0, 0, 0], (200.0 - 123.675) / 58.395, atol=1e-5)
+    assert np.isclose(blob[0, 1, 0, 0], (20.0 - 116.28) / 57.12, atol=1e-5)
+    assert np.isclose(blob[0, 2, 0, 0], (10.0 - 103.53) / 57.375, atol=1e-5)
 
 
 def test_resolve_model_path_and_scrfd_dynamic_batch_decode(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 import cv2
@@ -118,6 +119,24 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
     return (arr / norm) if norm > 1e-8 else arr
 
 
+def _preprocess_osnet_crops(crops_bgr: list[np.ndarray], *, width: int = 128, height: int = 256) -> np.ndarray:
+    """Convert BGR person crops to exact ImageNet-normalized NCHW float32 RGB for OSNet.
+
+    Uses precomputed per-channel LUTs instead of ``cv2.dnn.blobFromImages`` so RGB mean
+    subtraction never depends on OpenCV's internal ``swapRB`` mean-reordering behavior.
+    """
+    n = len(crops_bgr)
+    out = np.empty((n, 3, height, width), dtype=np.float32)
+    for idx, crop in enumerate(crops_bgr):
+        im = crop
+        if im.shape[0] != height or im.shape[1] != width:
+            im = cv2.resize(im, (width, height), interpolation=cv2.INTER_LINEAR)
+        out[idx, 0] = _LUT_IMAGENET_R[im[:, :, 2]]
+        out[idx, 1] = _LUT_IMAGENET_G[im[:, :, 1]]
+        out[idx, 2] = _LUT_IMAGENET_B[im[:, :, 0]]
+    return out
+
+
 def _file_sig(path: str | Path) -> str:
     p = resolve_model_path(path)
     if not p.exists():
@@ -156,29 +175,33 @@ class GpuDetPoseBackend:
         self._prep_pool: ThreadPoolExecutor | None = None
         self._det_buf: np.ndarray | None = None
         self._pose_buf: np.ndarray | None = None
+        self._load_lock = threading.RLock()
 
     def _get_prep_pool(self) -> ThreadPoolExecutor:
-        if self._prep_pool is None:
-            self._prep_pool = ThreadPoolExecutor(max_workers=_PREP_WORKERS, thread_name_prefix="detpose_prep")
-        return self._prep_pool
+        with self._load_lock:
+            if self._prep_pool is None:
+                self._prep_pool = ThreadPoolExecutor(max_workers=_PREP_WORKERS, thread_name_prefix="detpose_prep")
+            return self._prep_pool
 
     def load(self) -> "GpuDetPoseBackend":
-        if self._det_runner is None:
-            self._det_runner = load_gpu_runner(self.detector_model, backend=self.backend)
-        if self._pose_runner is None:
-            self._pose_runner = load_gpu_runner(self.pose_model, backend=self.backend)
+        with self._load_lock:
+            if self._det_runner is None:
+                self._det_runner = load_gpu_runner(self.detector_model, backend=self.backend)
+            if self._pose_runner is None:
+                self._pose_runner = load_gpu_runner(self.pose_model, backend=self.backend)
         return self
 
     def close(self) -> None:
-        if self._prep_pool is not None:
-            self._prep_pool.shutdown(wait=False)
-            self._prep_pool = None
-        if self._det_runner is not None:
-            self._det_runner.close()
-            self._det_runner = None
-        if self._pose_runner is not None:
-            self._pose_runner.close()
-            self._pose_runner = None
+        with self._load_lock:
+            if self._prep_pool is not None:
+                self._prep_pool.shutdown(wait=False)
+                self._prep_pool = None
+            if self._det_runner is not None:
+                self._det_runner.close()
+                self._det_runner = None
+            if self._pose_runner is not None:
+                self._pose_runner.close()
+                self._pose_runner = None
 
     def _preprocess_det_batch(self, images_bgr: list[np.ndarray]) -> np.ndarray:
         """Multi-threaded cv2.resize + exact 256-entry float32 LUT directly into reusable NCHW buffer."""
@@ -233,19 +256,26 @@ class GpuDetPoseBackend:
 
         if not images_bgr:
             return []
-        self.load()
-        assert self._det_runner is not None and self._pose_runner is not None
+        with self._load_lock:
+            self.load()
+            det_runner = self._det_runner
+            pose_runner = self._pose_runner
+        assert det_runner is not None and pose_runner is not None
 
-        det_in_name = self._det_runner.input_names[0]
-        pose_in_name = self._pose_runner.input_names[0]
+        det_in_name = det_runner.input_names[0]
+        pose_in_name = pose_runner.input_names[0]
 
         # 1. Run RF-DETR across all frames in batch (runner auto-chunks if static batch=1)
         det_batch = self._preprocess_det_batch(images_bgr)
-        det_out = self._det_runner.run({det_in_name: det_batch})
+        det_out = det_runner.run({det_in_name: det_batch})
         pred_boxes = det_out.get("pred_boxes")
+        if pred_boxes is None:
+            pred_boxes = det_out.get("dets")
         pred_logits = det_out.get("pred_logits")
         if pred_logits is None:
             pred_logits = det_out.get("logits")
+        if pred_logits is None:
+            pred_logits = det_out.get("labels")
         if pred_boxes is None or pred_logits is None:
             outs = list(det_out.values())
             pred_boxes, pred_logits = outs[0], outs[1]
@@ -325,7 +355,7 @@ class GpuDetPoseBackend:
             else:
                 list(self._get_prep_pool().map(_prep_pose_one, range(n_pose)))
 
-            pose_out = self._pose_runner.run({pose_in_name: pose_batch})
+            pose_out = pose_runner.run({pose_in_name: pose_batch})
             simcc_x = pose_out.get("simcc_x")
             simcc_y = pose_out.get("simcc_y")
             if simcc_x is None or simcc_y is None:
@@ -373,22 +403,25 @@ class GpuFaceReIDBackend:
         self._arcface: NativeTrtRunner | OnnxGpuRunner | None = None
         self._osnet: NativeTrtRunner | OnnxGpuRunner | None = None
         self._anchor_cache: dict[int, np.ndarray] = {}
+        self._load_lock = threading.RLock()
 
     def load(self) -> "GpuFaceReIDBackend":
-        if self._scrfd is None:
-            self._scrfd = load_gpu_runner(self.face_detector_model, backend=self.backend)
-        if self._arcface is None:
-            self._arcface = load_gpu_runner(self.face_recog_model, backend=self.backend)
-        if self._osnet is None:
-            self._osnet = load_gpu_runner(self.reid_model, backend=self.backend)
+        with self._load_lock:
+            if self._scrfd is None:
+                self._scrfd = load_gpu_runner(self.face_detector_model, backend=self.backend)
+            if self._arcface is None:
+                self._arcface = load_gpu_runner(self.face_recog_model, backend=self.backend)
+            if self._osnet is None:
+                self._osnet = load_gpu_runner(self.reid_model, backend=self.backend)
         return self
 
     def close(self) -> None:
-        for attr in ("_scrfd", "_arcface", "_osnet"):
-            runner = getattr(self, attr)
-            if runner is not None:
-                runner.close()
-                setattr(self, attr, None)
+        with self._load_lock:
+            for attr in ("_scrfd", "_arcface", "_osnet"):
+                runner = getattr(self, attr)
+                if runner is not None:
+                    runner.close()
+                    setattr(self, attr, None)
 
     def weights_signature(self) -> dict[str, Any]:
         return {
@@ -453,7 +486,9 @@ class GpuFaceReIDBackend:
         self, images_bgr: list[np.ndarray]
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Batched SCRFD face detection supporting both dynamic [B,N,C] and static [N,C] engines."""
-        assert self._scrfd is not None
+        with self._load_lock:
+            scrfd = self._scrfd
+        assert scrfd is not None
         if not images_bgr:
             return []
         in_size = 640
@@ -477,17 +512,17 @@ class GpuFaceReIDBackend:
             swapRB=True,
             crop=False,
         )
-        in_name = self._scrfd.input_names[0]
-        out_names = self._scrfd.output_names
+        in_name = scrfd.input_names[0]
+        out_names = scrfd.output_names
         n_imgs = len(images_bgr)
 
         # Check if runner supports dynamic batch > 1 (or single image)
-        can_batch = n_imgs == 1 or getattr(self._scrfd, "max_batch_size", 1) > 1
-        if isinstance(self._scrfd, OnnxGpuRunner):
-            can_batch = n_imgs == 1 or self._scrfd._static_batch != 1
+        can_batch = n_imgs == 1 or getattr(scrfd, "max_batch_size", 1) > 1
+        if isinstance(scrfd, OnnxGpuRunner):
+            can_batch = n_imgs == 1 or scrfd._static_batch != 1
 
         if can_batch:
-            raw = self._scrfd.run({in_name: blobs})
+            raw = scrfd.run({in_name: blobs})
             outs_all = [raw[n] for n in out_names]
             results: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
             for i in range(n_imgs):
@@ -503,7 +538,7 @@ class GpuFaceReIDBackend:
         # Static batch=1 fallback
         results = []
         for i in range(n_imgs):
-            raw = self._scrfd.run({in_name: blobs[i : i + 1]})
+            raw = scrfd.run({in_name: blobs[i : i + 1]})
             per_outs = [raw[n] for n in out_names]
             results.append(self._decode_scrfd_outputs(per_outs, scales[i], in_size))
         return results
@@ -536,8 +571,10 @@ class GpuFaceReIDBackend:
     def embed_crop(self, face_bgr: np.ndarray) -> np.ndarray | None:
         if face_bgr is None or face_bgr.size == 0:
             return None
-        self.load()
-        assert self._arcface is not None
+        with self._load_lock:
+            self.load()
+            arcface = self._arcface
+        assert arcface is not None
         lmk5: np.ndarray | None = None
         if min(face_bgr.shape[:2]) >= 40:
             boxes, scores, kps = self._detect_faces_scrfd(face_bgr)
@@ -548,8 +585,8 @@ class GpuFaceReIDBackend:
         blob = cv2.dnn.blobFromImage(
             aligned, scalefactor=1.0 / 127.5, size=(112, 112), mean=(127.5, 127.5, 127.5), swapRB=True, crop=False
         )
-        in_name = self._arcface.input_names[0]
-        out = self._arcface.run({in_name: blob})
+        in_name = arcface.input_names[0]
+        out = arcface.run({in_name: blob})
         emb = next(iter(out.values()))[0]
         return _l2_normalize(emb)
 
@@ -558,8 +595,11 @@ class GpuFaceReIDBackend:
 
         if not items:
             return []
-        self.load()
-        assert self._arcface is not None and self._osnet is not None
+        with self._load_lock:
+            self.load()
+            arcface = self._arcface
+            osnet = self._osnet
+        assert arcface is not None and osnet is not None
 
         face_crops_bgr: list[np.ndarray] = []
         face_meta: list[tuple[int, Box, float, np.ndarray]] = []  # (item_idx, box, score, lmk5)
@@ -597,7 +637,7 @@ class GpuFaceReIDBackend:
             arc_in = cv2.dnn.blobFromImages(
                 face_crops_bgr, scalefactor=1.0 / 127.5, size=(112, 112), mean=(127.5, 127.5, 127.5), swapRB=True, crop=False
             )
-            arc_out = self._arcface.run({self._arcface.input_names[0]: arc_in})
+            arc_out = arcface.run({arcface.input_names[0]: arc_in})
             arc_embs = next(iter(arc_out.values()))
             for i, (item_idx, fbox, score, lmk) in enumerate(face_meta):
                 results[item_idx].faces.append(
@@ -609,14 +649,10 @@ class GpuFaceReIDBackend:
                     )
                 )
 
-        # Batched OSNet-AIN Body ReID GPU pass
+        # Batched OSNet-AIN Body ReID GPU pass (exact ImageNet RGB LUT normalization)
         if reid_crops_bgr:
-            mean_bgr = (_IMAGENET_MEAN_255[2], _IMAGENET_MEAN_255[1], _IMAGENET_MEAN_255[0])
-            os_in = cv2.dnn.blobFromImages(
-                reid_crops_bgr, scalefactor=1.0, size=(128, 256), mean=mean_bgr, swapRB=True, crop=False
-            )
-            os_in *= _IMAGENET_INV_STD_255
-            os_out = self._osnet.run({self._osnet.input_names[0]: os_in})
+            os_in = _preprocess_osnet_crops(reid_crops_bgr, width=128, height=256)
+            os_out = osnet.run({osnet.input_names[0]: os_in})
             os_embs = next(iter(os_out.values()))
             for i, (item_idx, p_i) in enumerate(reid_meta):
                 results[item_idx].body_reid_embeddings[p_i] = _l2_normalize(os_embs[i])
@@ -644,16 +680,19 @@ class GpuStereoDepthBackend:
         self.input_width = max(64, (int(input_width) // 32) * 32)
         self.input_height = max(64, (int(input_height) // 32) * 32)
         self._runner: NativeTrtRunner | OnnxGpuRunner | None = None
+        self._load_lock = threading.RLock()
 
     def load(self) -> "GpuStereoDepthBackend":
-        if self._runner is None:
-            self._runner = load_gpu_runner(self.model_path, backend=self.backend)
+        with self._load_lock:
+            if self._runner is None:
+                self._runner = load_gpu_runner(self.model_path, backend=self.backend)
         return self
 
     def close(self) -> None:
-        if self._runner is not None:
-            self._runner.close()
-            self._runner = None
+        with self._load_lock:
+            if self._runner is not None:
+                self._runner.close()
+                self._runner = None
 
     def _prep_eye(self, bgr: np.ndarray) -> np.ndarray:
         rgb = cv2.cvtColor(
@@ -668,8 +707,10 @@ class GpuStereoDepthBackend:
 
         if not items:
             return []
-        self.load()
-        assert self._runner is not None
+        with self._load_lock:
+            self.load()
+            runner = self._runner
+        assert runner is not None
 
         left_batch = cv2.dnn.blobFromImages(
             [it.left_bgr for it in items], scalefactor=1.0, size=(self.input_width, self.input_height), swapRB=True, crop=False
@@ -678,10 +719,10 @@ class GpuStereoDepthBackend:
             [it.right_bgr for it in items], scalefactor=1.0, size=(self.input_width, self.input_height), swapRB=True, crop=False
         )
 
-        in_names = self._runner.input_names
+        in_names = runner.input_names
         left_key = "left_image" if "left_image" in in_names else in_names[0]
         right_key = "right_image" if "right_image" in in_names else in_names[1]
-        raw = self._runner.run({left_key: left_batch, right_key: right_batch})
+        raw = runner.run({left_key: left_batch, right_key: right_batch})
         disps = next(iter(raw.values()))  # (B, 1, H, W)
 
         outputs: list[StereoDepthRawOutput] = []

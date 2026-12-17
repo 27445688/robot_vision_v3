@@ -60,3 +60,56 @@ def test_same_frame_uniqueness_prevents_duplicate_names() -> None:
     out = fusion.update(people=[p1, p2], faces=[f1, f2], now_ms=1000, thresholds=thresh, matcher=matcher)
     names = [p.name for p in out if p.name]
     assert names == ["李四"]
+
+
+def test_trackless_iou_assignment_is_one_to_one_and_preserves_face_on_skip() -> None:
+    from vision_v3.inference.backends import _synthetic_keypoints_for_box
+
+    fusion = PersonFaceReIDFusion()
+    thresh = IdentityThresholds(face_vote_window=2, face_min_votes=1)
+    face_vec = _unit(404)
+
+    def matcher(_emb: np.ndarray) -> tuple[str | None, float, float]:
+        return ("王五", 0.90, 0.25)
+
+    # Frame 1: one trackless person (as emitted by RF-DETR with track_id=None) gets identified
+    b1 = Box(100, 50, 300, 450)
+    p1 = Person3D("tmp_1", None, b1, 0.95, keypoints=_synthetic_keypoints_for_box(b1))
+    f1 = FaceObservation(Box(160, 70, 240, 170), 0.96, embedding=face_vec, liveness_ok=True, liveness_depth_std_m=0.03)
+    out1 = fusion.update(people=[p1], faces=[f1], now_ms=1000, thresholds=thresh, matcher=matcher)
+    pid1 = out1[0].person_id
+    assert out1[0].name == "王五" and out1[0].identity_state == "identified"
+
+    # Frame 2: two heavily overlapping trackless boxes BOTH have IoU > 0.35 with b1 -> MUST receive distinct IDs!
+    b_near_a = Box(105, 52, 305, 452)
+    b_near_b = Box(155, 55, 355, 455)
+    assert b_near_a.iou(b1) > 0.35 and b_near_b.iou(b1) > 0.35
+    out2 = fusion.update(
+        people=[
+            Person3D("tmp_a", None, b_near_a, 0.94, keypoints=_synthetic_keypoints_for_box(b_near_a)),
+            Person3D("tmp_b", None, b_near_b, 0.91, keypoints=_synthetic_keypoints_for_box(b_near_b)),
+        ],
+        faces=[],
+        now_ms=1100,
+        thresholds=thresh,
+        matcher=matcher,
+    )
+    assert out2[0].person_id == pid1
+    assert out2[1].person_id != pid1
+    # When SCRFD actually ran (face_reid_skipped=False) and saw no face, person.face stays None
+    assert out2[0].face is None
+
+    # Frame 3: single identified person on FaceReID-skipped frame -> RTMW face68 synthesizes continuous face_bbox!
+    out3 = fusion.update(
+        people=[Person3D("tmp_c", None, b_near_a, 0.95, keypoints=_synthetic_keypoints_for_box(b_near_a))],
+        faces=[],
+        now_ms=1200,
+        thresholds=thresh,
+        matcher=matcher,
+        face_reid_skipped=True,
+    )
+    assert out3[0].person_id == pid1
+    assert out3[0].identity_state == "identified"
+    assert out3[0].face is not None and out3[0].face.box.is_valid()
+    assert out3[0].face.liveness_ok is True
+    assert out3[0].face.liveness_depth_std_m == 0.03
