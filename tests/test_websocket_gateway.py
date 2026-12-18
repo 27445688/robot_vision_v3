@@ -359,7 +359,9 @@ def test_optional_unified_http_and_ws_auth(tmp_path: Path, monkeypatch) -> None:
     ws_paths = {getattr(r, "path", None) for r in app.routes}
     assert "/ws/v3/brain/{robot_id}" in ws_paths
 
-    async def _asgi_get(path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str]]:
+    async def _asgi_get(
+        path: str, headers: dict[str, str] | None = None, *, query_string: str = ""
+    ) -> tuple[int, dict[str, str], str]:
         raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()]
         scope = {
             "type": "http",
@@ -369,13 +371,14 @@ def test_optional_unified_http_and_ws_auth(tmp_path: Path, monkeypatch) -> None:
             "scheme": "http",
             "path": path,
             "raw_path": path.encode("ascii"),
-            "query_string": b"",
+            "query_string": query_string.encode("ascii"),
             "headers": raw_headers,
             "client": ("127.0.0.1", 12345),
             "server": ("127.0.0.1", 8780),
         }
         status_code = 500
         resp_headers: dict[str, str] = {}
+        body_parts: list[bytes] = []
 
         async def receive():
             return {"type": "http.request", "body": b"", "more_body": False}
@@ -385,34 +388,59 @@ def test_optional_unified_http_and_ws_auth(tmp_path: Path, monkeypatch) -> None:
             if msg["type"] == "http.response.start":
                 status_code = int(msg["status"])
                 resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in msg.get("headers", [])}
+            elif msg["type"] == "http.response.body":
+                body_parts.append(msg.get("body", b""))
 
         await app(scope, receive, send)
-        return status_code, resp_headers
+        return status_code, resp_headers, b"".join(body_parts).decode("utf-8", errors="replace")
 
     async def _run() -> None:
         # 1. Auth env unset -> open for local dev
         monkeypatch.delenv("VISION_V3_API_TOKEN", raising=False)
-        st, _ = await _asgi_get("/api/v3/schemas")
+        st, _, _ = await _asgi_get("/api/v3/schemas")
         assert st == 200
         assert check_http_auth({}, "VISION_V3_API_TOKEN") is True
 
-        # 2. Auth env set -> /health stays open, /api/v3/* and /ws/v3/* require matching token
+        # 2. Auth env set -> /health stays open, /api/v3/* & OpenAPI docs require matching token
         monkeypatch.setenv("VISION_V3_API_TOKEN", "top-secret-5090")
-        st_health, _ = await _asgi_get("/health")
+        st_health, _, _ = await _asgi_get("/health")
         assert st_health == 200
 
-        st_no_auth, hdrs_401 = await _asgi_get("/api/v3/schemas")
+        st_no_auth, hdrs_401, _ = await _asgi_get("/api/v3/schemas")
         assert st_no_auth == 401
         assert hdrs_401.get("www-authenticate") == "Bearer"
 
-        st_bad, _ = await _asgi_get("/api/v3/schemas", {"Authorization": "Bearer wrong"})
+        for doc_path in ("/docs", "/redoc", "/openapi.json"):
+            st_doc_unauth, _, _ = await _asgi_get(doc_path)
+            assert st_doc_unauth == 401
+            st_doc_ok, _, _ = await _asgi_get(doc_path, {"Authorization": "Bearer top-secret-5090"})
+            assert st_doc_ok == 200
+
+        st_bad, _, _ = await _asgi_get("/api/v3/schemas", {"Authorization": "Bearer wrong"})
         assert st_bad == 401
 
-        st_bearer, _ = await _asgi_get("/api/v3/schemas", {"Authorization": "Bearer top-secret-5090"})
+        st_bearer, _, _ = await _asgi_get("/api/v3/schemas", {"Authorization": "Bearer top-secret-5090"})
         assert st_bearer == 200
 
-        st_apikey, _ = await _asgi_get("/api/v3/schemas", {"X-API-Key": "top-secret-5090"})
+        st_apikey, _, _ = await _asgi_get("/api/v3/schemas", {"X-API-Key": "top-secret-5090"})
         assert st_apikey == 200
+
+        # 3. Metrics endpoint (JSON + Prometheus exposition) protected by same auth middleware
+        st_m_unauth, _, _ = await _asgi_get("/api/v3/metrics")
+        assert st_m_unauth == 401
+        st_m_json, _, body_json = await _asgi_get("/api/v3/metrics", {"Authorization": "Bearer top-secret-5090"})
+        assert st_m_json == 200
+        parsed_m = json.loads(body_json)
+        assert "active_robots" in parsed_m and "face_reid_skip_rate" in parsed_m
+
+        st_m_prom, _, body_prom = await _asgi_get(
+            "/api/v3/metrics",
+            {"Authorization": "Bearer top-secret-5090"},
+            query_string="format=prometheus",
+        )
+        assert st_m_prom == 200
+        assert "vision_v3_active_robots" in body_prom
+        assert "vision_v3_face_reid_skip_rate" in body_prom
 
         # WS Robot & Brain reject unauthorized BEFORE accept with code 4401
         ws_unauth = _InMemoryWebSocket()
@@ -547,6 +575,121 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
         assert sess._on_async_feedback is None
         assert sess._feedback_listeners == []
         assert sess._gaze_listeners == []
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
+
+
+def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path: Path, monkeypatch) -> None:
+    from vision_v3.semantic.service import UnifiedSemanticService
+    from vision_v3.semantic.vlm_client import FakeVlmClient
+
+    monkeypatch.delenv("VISION_V3_API_TOKEN", raising=False)
+    srv = ServerConfig(
+        service=ServiceConfig(clock_log_path=None),
+        gpu_pool={"stereo_depth": StereoDepthPoolConfig(target_hz=4.0, async_stereo=True)},
+        semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
+        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+    )
+    cal = LiveCalibrationStore(
+        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=1, face_vote_window=2))
+    )
+    sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=80.0))
+    mgr = SessionManager(srv, calibration_store=cal, semantic_service=sem)
+    face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
+    mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
+    left = np.full((240, 320, 3), 120, dtype=np.uint8)
+    right = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+    class _StallingWebSocket(_InMemoryWebSocket):
+        async def send_json(self, data: dict[str, Any]) -> None:
+            if data.get("type") == "vision_feedback":
+                await asyncio.sleep(5.0)  # simulate stalled TCP peer
+            await super().send_json(data)
+
+    async def _run() -> None:
+        ws_robot = _InMemoryWebSocket()
+        ws_brain = _InMemoryWebSocket(query_params={"gaze_summary_hz": "0"})
+        ws_slow_brain = _StallingWebSocket(query_params={"gaze_summary_hz": "0"})
+
+        t_robot = asyncio.create_task(handle_robot_websocket(ws_robot, "r_p1", mgr, send_timeout_s=0.08))  # type: ignore[arg-type]
+        t_brain = asyncio.create_task(handle_brain_websocket(ws_brain, "r_p1", mgr, send_timeout_s=0.08))  # type: ignore[arg-type]
+        t_slow = asyncio.create_task(handle_brain_websocket(ws_slow_brain, "r_p1", mgr, send_timeout_s=0.06))  # type: ignore[arg-type]
+        try:
+            assert (await ws_brain.client_recv_json())["type"] == "session_state"
+            assert (await ws_slow_brain.client_recv_json())["type"] == "session_state"
+
+            # Seed one frame
+            pkt = build_stereo_packet(
+                robot_id="r_p1",
+                frame_id=1,
+                device_ts_ms=2000,
+                left_bgr=left,
+                right_bgr=right,
+                doa_deg=0.0,
+                doa_confidence=0.9,
+                vad_active=True,
+            )
+            await ws_robot.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt))
+            assert (await ws_robot.client_recv_json())["type"] == "gaze_target"
+            assert (await ws_brain.client_recv_json())["type"] == "gaze_summary"
+            # Wait for 80ms async_frame VLM to push to healthy Brain while slow Brain times out cleanly (< 0.35s)
+            t_fb0 = time.perf_counter()
+            b_fb = await ws_brain.client_recv_json(timeout_s=1.0)
+            assert b_fb["type"] == "vision_feedback"
+            r_fb = await ws_robot.client_recv_json(timeout_s=1.0)
+            assert r_fb["type"] == "vision_feedback"
+            assert (time.perf_counter() - t_fb0) < 0.50
+
+            # 1. Robot sends slow 80ms ask_vision; while in-flight, Brain sends look_at -> Robot MUST still receive it!
+            await ws_robot.client_send_json(
+                {
+                    "type": "directive",
+                    "payload": {"request_id": "rob_ask_1", "action": "ask_vision", "question": "桌上有什么", "ts_ms": 2100},
+                }
+            )
+            await asyncio.sleep(0.01)
+            await ws_brain.client_send_json(
+                {
+                    "type": "directive",
+                    "payload": {"request_id": "brain_look_1", "action": "look_at", "target_name": "王小明", "ts_ms": 2110},
+                }
+            )
+            got_robot = [await ws_robot.client_recv_json(timeout_s=1.0), await ws_robot.client_recv_json(timeout_s=1.0)]
+            r_types = {m["type"]: m for m in got_robot}
+            assert "gaze_target" in r_types
+            assert r_types["gaze_target"]["gaze_target"]["request_id"] == "brain_look_1"
+            assert "directive_result" in r_types
+            assert r_types["directive_result"]["result"]["request_id"] == "rob_ask_1"
+
+            # Drain Brain messages from above (look_at gaze_summary + directive_result + robot's ask_vision broadcast)
+            for _ in range(3):
+                await ws_brain.client_recv_json(timeout_s=1.0)
+
+            # 2. Brain sends its OWN ask_vision -> Brain gets directive_result ONCE (no duplicate vision_feedback),
+            # while Robot still receives vision_feedback(source="directive")!
+            await ws_brain.client_send_json(
+                {
+                    "type": "directive",
+                    "payload": {"request_id": "brain_ask_2", "action": "ask_vision", "question": "杯子颜色", "ts_ms": 2200},
+                }
+            )
+            b_ask = await ws_brain.client_recv_json(timeout_s=1.0)
+            assert b_ask["type"] == "directive_result"
+            assert b_ask["result"]["request_id"] == "brain_ask_2"
+            # Verify NO duplicate vision_feedback queued for Brain
+            await ws_brain.client_send_json({"type": "ping", "ts_ms": 77})
+            assert (await ws_brain.client_recv_json(timeout_s=1.0))["type"] == "pong"
+
+            r_dir_fb = await ws_robot.client_recv_json(timeout_s=1.0)
+            assert r_dir_fb["type"] == "vision_feedback" and r_dir_fb["source"] == "directive"
+        finally:
+            await ws_robot.client_disconnect()
+            await ws_brain.client_disconnect()
+            await ws_slow_brain.client_disconnect()
+            await asyncio.gather(t_robot, t_brain, t_slow)
 
     try:
         asyncio.run(_run())

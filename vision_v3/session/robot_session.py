@@ -166,28 +166,30 @@ class RobotSession:
     async def _broadcast_feedback(
         self, snapshot: WorldSnapshot | None, fb: VisionFeedback, source: str
     ) -> None:
+        coros = []
         for listener in list(self._feedback_listeners):
             try:
                 maybe_coro = listener(snapshot, fb, source)
                 if asyncio.iscoroutine(maybe_coro):
-                    await maybe_coro
-            except asyncio.CancelledError:
-                raise
+                    coros.append(maybe_coro)
             except Exception:
                 continue
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
 
     async def _broadcast_gaze(
         self, snapshot: WorldSnapshot, attention: AttentionDecision, source: str
     ) -> None:
+        coros = []
         for listener in list(self._gaze_listeners):
             try:
                 maybe_coro = listener(snapshot, attention, source)
                 if asyncio.iscoroutine(maybe_coro):
-                    await maybe_coro
-            except asyncio.CancelledError:
-                raise
+                    coros.append(maybe_coro)
             except Exception:
                 continue
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
 
     def _should_run_face_reid(
         self,

@@ -36,7 +36,7 @@ dev = [
 robot-vision-v3 = "vision_v3.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["vision_v3*", "edge_sender*"]
+include = ["vision_v3*", "edge_sender*", "brain_sdk*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

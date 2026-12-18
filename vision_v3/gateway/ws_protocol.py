@@ -50,6 +50,8 @@ except Exception:  # pragma: no cover - optional dependency
 MAX_BINARY_HEADER_BYTES = 65536
 MAX_BG_TASKS_PER_CONN = 16
 MAX_DEDUP_KEYS = 256
+WS_SEND_TIMEOUT_S = 2.0
+_GAZE_DIRECTIVE_ACTIONS = frozenset({"look_at", "release_gaze", "cancel_directive"})
 
 
 def _feedback_dedup_key(fb: VisionFeedback) -> tuple[Any, ...]:
@@ -123,7 +125,13 @@ def _build_stereo_frame(meta: StereoFrameMeta, raw_jpeg: bytes, received_ts_ms: 
     )
 
 
-async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: SessionManager) -> None:
+async def handle_robot_websocket(
+    websocket: WebSocket,
+    robot_id: str,
+    mgr: SessionManager,
+    *,
+    send_timeout_s: float = WS_SEND_TIMEOUT_S,
+) -> None:
     """Serve a bidirectional WebSocket session for one desktop robot."""
     if not check_ws_auth(websocket, mgr.server_config.service.auth_token_env):
         await websocket.close(code=4401, reason="unauthorized")
@@ -146,6 +154,7 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
     pushed_keys_order: deque[tuple[Any, ...]] = deque()
     pushed_keys_set: set[tuple[Any, ...]] = set()
     local_directive_ids: set[str] = set()
+    local_gaze_directive_ids: set[str] = set()
     bg_tasks: set[asyncio.Task[Any]] = set()
 
     # Latest-frame-wins 1-slot mailbox so slow GPU spikes drop stale frames instead of queueing lag
@@ -165,15 +174,16 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
         nonlocal closed
         if closed:
             return False
-        async with send_lock:
-            if closed:
-                return False
-            try:
-                await websocket.send_json(payload)
-                return True
-            except Exception:
-                closed = True
-                return False
+        try:
+            async with asyncio.timeout(send_timeout_s):
+                async with send_lock:
+                    if closed:
+                        return False
+                    await websocket.send_json(payload)
+                    return True
+        except Exception:
+            closed = True
+            return False
 
     async def push_error(code: str, detail: str, *, request_id: str | None = None) -> None:
         msg: dict[str, Any] = {"type": "error", "code": code, "detail": detail}
@@ -211,7 +221,13 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
 
     async def on_external_gaze(snapshot: WorldSnapshot, attention: AttentionDecision, source: str) -> None:
         # Immediately push gaze_target to the robot when Brain/HTTP issues a look_at/release_gaze directive
-        if source != "directive" or local_directive_ids:
+        if source != "directive":
+            return
+        req_id = attention.command.request_id
+        if req_id is not None:
+            if req_id in local_gaze_directive_ids:
+                return
+        elif local_gaze_directive_ids:
             return
         await safe_send(
             {
@@ -324,6 +340,9 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
 
     async def _run_directive(directive: VisionDirective) -> None:
         local_directive_ids.add(directive.request_id)
+        is_gaze_dir = directive.action in _GAZE_DIRECTIVE_ACTIONS
+        if is_gaze_dir:
+            local_gaze_directive_ids.add(directive.request_id)
         try:
             res = await session.handle_directive(directive)
             await safe_send({"type": "directive_result", "robot_id": rid, "result": res})
@@ -333,6 +352,8 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
             await push_error("directive_error", str(exc), request_id=directive.request_id)
         finally:
             local_directive_ids.discard(directive.request_id)
+            if is_gaze_dir:
+                local_gaze_directive_ids.discard(directive.request_id)
 
     worker_task = asyncio.create_task(frame_worker())
     try:
@@ -498,6 +519,7 @@ async def handle_brain_websocket(
     mgr: SessionManager,
     *,
     default_gaze_summary_hz: float = 2.0,
+    send_timeout_s: float = WS_SEND_TIMEOUT_S,
 ) -> None:
     """Serve a dedicated bidirectional Brain channel ``WS /ws/v3/brain/{robot_id}``.
 
@@ -530,6 +552,7 @@ async def handle_brain_websocket(
     closed = False
     pushed_keys_order: deque[tuple[Any, ...]] = deque()
     pushed_keys_set: set[tuple[Any, ...]] = set()
+    local_directive_ids: set[str] = set()
     bg_tasks: set[asyncio.Task[Any]] = set()
 
     # Non-blocking 1-slot gaze mailbox so a slow Brain TCP link NEVER blocks RobotSession.process_frame()
@@ -551,15 +574,16 @@ async def handle_brain_websocket(
         nonlocal closed
         if closed:
             return False
-        async with send_lock:
-            if closed:
-                return False
-            try:
-                await websocket.send_json(payload)
-                return True
-            except Exception:
-                closed = True
-                return False
+        try:
+            async with asyncio.timeout(send_timeout_s):
+                async with send_lock:
+                    if closed:
+                        return False
+                    await websocket.send_json(payload)
+                    return True
+        except Exception:
+            closed = True
+            return False
 
     async def push_error(code: str, detail: str, *, request_id: str | None = None) -> None:
         msg: dict[str, Any] = {"type": "error", "code": code, "detail": detail}
@@ -585,6 +609,8 @@ async def handle_brain_websocket(
         return sent
 
     async def on_brain_feedback(snapshot: WorldSnapshot | None, fb: VisionFeedback, source: str) -> None:
+        if source == "directive" and fb.request_id and fb.request_id in local_directive_ids:
+            return
         await push_feedback(snapshot, fb, source=source)
 
     def on_brain_gaze(snapshot: WorldSnapshot, attention: AttentionDecision, source: str) -> None:
@@ -669,6 +695,7 @@ async def handle_brain_websocket(
             await push_error("asr_error", str(exc))
 
     async def _run_directive(directive: VisionDirective) -> None:
+        local_directive_ids.add(directive.request_id)
         try:
             res = await session.handle_directive(directive)
             await safe_send({"type": "directive_result", "robot_id": rid, "result": res})
@@ -676,6 +703,8 @@ async def handle_brain_websocket(
             raise
         except Exception as exc:
             await push_error("directive_error", str(exc), request_id=directive.request_id)
+        finally:
+            local_directive_ids.discard(directive.request_id)
 
     session.add_feedback_listener(on_brain_feedback)
     session.add_gaze_listener(on_brain_gaze)
