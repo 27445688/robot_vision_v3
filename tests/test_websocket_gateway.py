@@ -1,15 +1,27 @@
-"""Offline unit & integration tests for bidirectional WS /ws/v3/robot/{robot_id} gateway."""
+"""Cross-platform offline unit & integration tests for bidirectional WS /ws/v3/robot/{robot_id}.
+
+Uses an in-memory async ``_InMemoryWebSocket`` to drive ``handle_robot_websocket`` directly so
+100% of WebSocket protocol tests execute reliably even on machines without ``httpx`` / ``httpx2``.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
+import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from fastapi.testclient import TestClient
 
 from edge_sender.stereo_sxs import build_stereo_packet
-from edge_sender.ws_client import encode_bgr_to_jpeg, pack_stereo_packet_to_ws_binary
+from edge_sender.ws_client import (
+    MAX_TRACKED_FRAME_TIMESTAMPS,
+    EdgeVisionWsClient,
+    encode_bgr_to_jpeg,
+    pack_stereo_packet_to_ws_binary,
+)
 from vision_v3.config import (
     GalleryConfig,
     HostCalibrationConfig,
@@ -20,9 +32,51 @@ from vision_v3.config import (
     ServiceConfig,
     StereoDepthPoolConfig,
 )
+from vision_v3.contracts.messages import AsrEvent
 from vision_v3.gateway.http_api import create_app
-from vision_v3.gateway.ws_protocol import pack_ws_binary_frame, unpack_ws_binary_frame
+from vision_v3.gateway.ws_protocol import handle_robot_websocket, unpack_ws_binary_frame
 from vision_v3.session.manager import SessionManager
+
+
+class _InMemoryWebSocket:
+    """Minimal FastAPI/Starlette WebSocket test double backed by asyncio.Queues."""
+
+    def __init__(self) -> None:
+        self._in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._out_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.accepted = False
+        self.closed = False
+        self.close_code: int | None = None
+
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed = True
+        self.close_code = code
+        await self._in_q.put({"type": "websocket.disconnect", "code": code})
+
+    async def receive(self) -> dict[str, Any]:
+        return await self._in_q.get()
+
+    async def send_json(self, data: dict[str, Any]) -> None:
+        if self.closed:
+            raise RuntimeError("socket closed")
+        await self._out_q.put(data)
+
+    # Client-side helpers
+    async def client_send_json(self, data: dict[str, Any]) -> None:
+        await self._in_q.put({"type": "websocket.receive", "text": json.dumps(data, ensure_ascii=False)})
+
+    async def client_send_bytes(self, data: bytes) -> None:
+        await self._in_q.put({"type": "websocket.receive", "bytes": data})
+
+    async def client_recv_json(self, *, timeout_s: float = 3.0) -> dict[str, Any]:
+        return await asyncio.wait_for(self._out_q.get(), timeout=timeout_s)
+
+    async def client_disconnect(self) -> None:
+        self.closed = True
+        await self._in_q.put({"type": "websocket.disconnect", "code": 1000})
 
 
 def _make_test_app(tmp_path: Path, *, async_semantic: bool = True):
@@ -41,7 +95,7 @@ def _make_test_app(tmp_path: Path, *, async_semantic: bool = True):
     return create_app(mgr), mgr
 
 
-def test_ws_binary_frame_pack_unpack_roundtrip() -> None:
+def test_ws_binary_frame_pack_unpack_roundtrip_and_client_bounds() -> None:
     left = np.full((120, 160, 3), 120, dtype=np.uint8)
     right = np.full((120, 160, 3), 120, dtype=np.uint8)
     pkt = build_stereo_packet(
@@ -61,24 +115,39 @@ def test_ws_binary_frame_pack_unpack_roundtrip() -> None:
     assert header["telemetry"]["doa_deg"] == 12.5
     assert jpeg[:2] == b"\xff\xd8"  # valid JPEG SOI marker
 
+    # Verify EdgeVisionWsClient bounds tracked frame timestamps even when frames are dropped server-side
+    client = EdgeVisionWsClient("ws://127.0.0.1:8780", "r_bin")
+    for fid in range(1, MAX_TRACKED_FRAME_TIMESTAMPS + 50):
+        client._record_sent_frame_ts(fid, float(fid))
+    assert len(client._send_ts_by_frame) == MAX_TRACKED_FRAME_TIMESTAMPS
+    assert 1 not in client._send_ts_by_frame
+    assert (MAX_TRACKED_FRAME_TIMESTAMPS + 49) in client._send_ts_by_frame
+
 
 def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path: Path) -> None:
     app, mgr = _make_test_app(tmp_path, async_semantic=True)
+    # Confirm FastAPI registers the WS route
+    ws_paths = {getattr(r, "path", None) for r in app.routes}
+    assert "/ws/v3/robot/{robot_id}" in ws_paths
+
     face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
     mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
 
     left = np.full((240, 320, 3), 120, dtype=np.uint8)
     right = np.full((240, 320, 3), 120, dtype=np.uint8)
 
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/v3/robot/robot_ws_1") as ws:
+    async def _run() -> None:
+        ws = _InMemoryWebSocket()
+        srv_task = asyncio.create_task(handle_robot_websocket(ws, "robot_ws_1", mgr))  # type: ignore[arg-type]
+        try:
             # 1. Ping / Pong
-            ws.send_json({"type": "ping", "ts_ms": 12345})
-            pong = ws.receive_json()
+            await ws.client_send_json({"type": "ping", "ts_ms": 12345})
+            pong = await ws.client_recv_json()
+            assert ws.accepted is True
             assert pong["type"] == "pong" and pong["ts_ms"] == 12345
 
             # 2. Standalone telemetry uplink with ack
-            ws.send_json(
+            await ws.client_send_json(
                 {
                     "type": "telemetry",
                     "ack": True,
@@ -91,7 +160,7 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
                     },
                 }
             )
-            ack = ws.receive_json()
+            ack = await ws.client_recv_json()
             assert ack["type"] == "telemetry_ack" and ack["device_ts_ms"] == 2000
 
             # 3. Zero-Base64 binary SxS stereo frame -> gaze_target + instant async vision_feedback push!
@@ -105,8 +174,8 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
                 doa_confidence=0.95,
                 vad_active=True,
             )
-            ws.send_bytes(pack_stereo_packet_to_ws_binary(pkt1))
-            got = [ws.receive_json(), ws.receive_json()]
+            await ws.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt1))
+            got = [await ws.client_recv_json(), await ws.client_recv_json()]
             by_type = {m["type"]: m for m in got}
             assert "gaze_target" in by_type and "vision_feedback" in by_type
             gaze_msg = by_type["gaze_target"]
@@ -124,15 +193,15 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
                 left_bgr=left,
                 right_bgr=right,
             )
-            ws.send_bytes(pack_stereo_packet_to_ws_binary(pkt2))
-            gaze2 = ws.receive_json()
+            await ws.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt2))
+            gaze2 = await ws.client_recv_json()
             assert gaze2["type"] == "gaze_target"
             assert "feedback" not in gaze2
             assert "visualllm_v2" not in gaze2["compat_v2"]
 
             # 5. Text Base64 frame fallback
             b64_img = base64.b64encode(encode_bgr_to_jpeg(pkt2.sxs_bgr)).decode("ascii")
-            ws.send_json(
+            await ws.client_send_json(
                 {
                     "type": "frame",
                     "meta": {
@@ -146,11 +215,11 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
                     "image_jpeg_b64": b64_img,
                 }
             )
-            gaze3 = ws.receive_json()
+            gaze3 = await ws.client_recv_json()
             assert gaze3["type"] == "gaze_target" and gaze3["frame_id"] == 3
 
-            # 6. ASR event over WS -> real-time vision_feedback push with local name binding
-            ws.send_json(
+            # 6. ASR event over WS -> real-time vision_feedback push with local name binding & aligned frame_id
+            await ws.client_send_json(
                 {
                     "type": "asr",
                     "payload": {
@@ -162,13 +231,14 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
                     },
                 }
             )
-            asr_fb = ws.receive_json()
+            asr_fb = await ws.client_recv_json()
             assert asr_fb["type"] == "vision_feedback" and asr_fb["source"] == "asr"
             assert asr_fb["feedback"]["utterance_id"] == "utt_ws_1"
             assert "（王小明）" in asr_fb["feedback"]["semantic_answer"]
+            assert asr_fb["compat_v2"]["visualllm_v2"]["frame_id"] == asr_fb["feedback"]["frame_id"]
 
             # 7. Directive over WS -> directive_result
-            ws.send_json(
+            await ws.client_send_json(
                 {
                     "type": "directive",
                     "payload": {
@@ -180,43 +250,93 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
                     },
                 }
             )
-            dir_msg = ws.receive_json()
+            dir_msg = await ws.client_recv_json()
             assert dir_msg["type"] == "directive_result"
             assert dir_msg["result"]["ok"] is True
             assert dir_msg["result"]["feedback"]["request_id"] == "dir_ws_1"
 
             # 8. Malformed binary/JSON messages return structured error without closing socket
-            ws.send_bytes(b"\x00\x00\x00\x05bad")
-            err1 = ws.receive_json()
+            await ws.client_send_bytes(b"\x00\x00\x00\x05bad")
+            err1 = await ws.client_recv_json()
             assert err1["type"] == "error" and err1["code"] == "invalid_binary_frame"
 
-            ws.send_json({"type": "telemetry", "payload": {"robot_id": "other_robot", "device_ts_ms": 2300}})
-            err2 = ws.receive_json()
+            # Atomic validation: corrupted frame with valid telemetry must NOT mutate session telemetry
+            sess = mgr.get_or_create("robot_ws_1")
+            prev_tel = sess.attention._latest_telemetry
+            await ws.client_send_json(
+                {
+                    "type": "frame",
+                    "telemetry": {"robot_id": "robot_ws_1", "device_ts_ms": 99999, "doa_deg": -45.0},
+                    "meta": {"bad_field": True},
+                    "image_jpeg_b64": b64_img,
+                }
+            )
+            err_atomic = await ws.client_recv_json()
+            assert err_atomic["type"] == "error" and err_atomic["code"] == "invalid_frame"
+            assert sess.attention._latest_telemetry is prev_tel
+
+            await ws.client_send_json({"type": "telemetry", "payload": {"robot_id": "other_robot", "device_ts_ms": 2300}})
+            err2 = await ws.client_recv_json()
             assert err2["type"] == "error" and err2["code"] == "invalid_telemetry"
 
             # Socket is still alive after errors
-            ws.send_json({"type": "ping", "ts_ms": 999})
-            assert ws.receive_json()["type"] == "pong"
+            await ws.client_send_json({"type": "ping", "ts_ms": 999})
+            assert (await ws.client_recv_json())["type"] == "pong"
+        finally:
+            await ws.client_disconnect()
+            await srv_task
 
         # 9. After disconnect, session callback is cleanly cleared
         sess = mgr.get_or_create("robot_ws_1")
         assert sess._on_async_feedback is None
 
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
 
-def test_ws_reconnect_does_not_clobber_active_session_handler(tmp_path: Path) -> None:
-    app, mgr = _make_test_app(tmp_path, async_semantic=True)
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/v3/robot/robot_reconn") as ws1:
-            sess = mgr.get_or_create("robot_reconn")
-            h1 = sess._on_async_feedback
-            assert h1 is not None
-            # Open replacement connection before old one finishes closing
-            with client.websocket_connect("/ws/v3/robot/robot_reconn") as ws2:
-                h2 = sess._on_async_feedback
-                assert h2 is not None and h2 is not h1
-                ws1.close()
-                # Closing ws1 must NOT clear ws2's active callback!
-                ws2.send_json({"type": "ping", "ts_ms": 1})
-                assert ws2.receive_json()["type"] == "pong"
-                assert sess._on_async_feedback is h2
-        assert mgr.get_or_create("robot_reconn")._on_async_feedback is None
+
+def test_ws_reconnect_preserves_handler_and_partial_asr_short_circuits(tmp_path: Path) -> None:
+    _app, mgr = _make_test_app(tmp_path, async_semantic=True)
+
+    async def _run() -> None:
+        # 1. Partial non-visual ASR on empty frame ring must return immediately (< 80ms, NOT wait 250ms!)
+        sess_empty = mgr.get_or_create("robot_empty_asr")
+        t0 = time.perf_counter()
+        fb = await sess_empty.handle_asr(
+            AsrEvent(robot_id="robot_empty_asr", utterance_id="u_part", text="今天天气", is_final=False, ts_ms=1000),
+            wait_frame_timeout_s=0.25,
+        )
+        assert fb is None
+        assert (time.perf_counter() - t0) * 1000.0 < 80.0
+
+        # 2. Overlapping reconnect: closing ws1 must NOT clear ws2's active callback
+        ws1 = _InMemoryWebSocket()
+        t1 = asyncio.create_task(handle_robot_websocket(ws1, "robot_reconn", mgr))  # type: ignore[arg-type]
+        await ws1.client_send_json({"type": "ping", "ts_ms": 1})
+        assert (await ws1.client_recv_json())["type"] == "pong"
+        sess = mgr.get_or_create("robot_reconn")
+        h1 = sess._on_async_feedback
+        assert h1 is not None
+
+        ws2 = _InMemoryWebSocket()
+        t2 = asyncio.create_task(handle_robot_websocket(ws2, "robot_reconn", mgr))  # type: ignore[arg-type]
+        await ws2.client_send_json({"type": "ping", "ts_ms": 2})
+        assert (await ws2.client_recv_json())["type"] == "pong"
+        h2 = sess._on_async_feedback
+        assert h2 is not None and h2 is not h1
+
+        await ws1.client_disconnect()
+        await t1
+        assert sess._on_async_feedback is h2
+
+        await ws2.client_send_json({"type": "ping", "ts_ms": 3})
+        assert (await ws2.client_recv_json())["type"] == "pong"
+        await ws2.client_disconnect()
+        await t2
+        assert sess._on_async_feedback is None
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())

@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict, deque
 import io
 import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import numpy as np
@@ -38,7 +39,8 @@ def encode_bgr_to_jpeg(bgr: np.ndarray, *, quality: int = 80) -> bytes:
         if ok:
             return buf.tobytes()
     buf_io = io.BytesIO()
-    Image.fromarray(bgr[:, :, ::-1]).save(buf_io, format="JPEG", quality=q)
+    rgb = bgr[:, :, :3][:, :, ::-1] if (bgr.ndim == 3 and bgr.shape[2] >= 3) else bgr
+    Image.fromarray(np.ascontiguousarray(rgb)).convert("RGB").save(buf_io, format="JPEG", quality=q)
     return buf_io.getvalue()
 
 
@@ -53,6 +55,9 @@ def _is_loopback_ws(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
 
 
+MAX_TRACKED_FRAME_TIMESTAMPS = 256
+
+
 @dataclass
 class EdgeStreamStats:
     robot_id: str
@@ -60,8 +65,8 @@ class EdgeStreamStats:
     gaze_received: int = 0
     feedback_received: int = 0
     legacy_face_hits: int = 0
-    errors: list[dict[str, Any]] = field(default_factory=list)
-    rtt_ms_samples: list[float] = field(default_factory=list)
+    errors: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=200))
+    rtt_ms_samples: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
     ping_rtt_ms: float | None = None
     last_gaze: dict[str, Any] | None = None
     last_feedback: dict[str, Any] | None = None
@@ -77,13 +82,18 @@ class EdgeVisionWsClient:
         robot_id: str,
         *,
         jpeg_quality: int = 80,
+        on_gaze: Callable[[dict[str, Any]], Any] | None = None,
+        on_feedback: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.base_ws_url = base_ws_url.rstrip("/")
         self.robot_id = robot_id
         self.jpeg_quality = jpeg_quality
+        self._on_gaze = on_gaze
+        self._on_feedback = on_feedback
         self._ws: Any = None
         self._recv_task: asyncio.Task[None] | None = None
-        self._send_ts_by_frame: dict[int, float] = {}
+        self._send_lock: asyncio.Lock | None = None
+        self._send_ts_by_frame: OrderedDict[int, float] = OrderedDict()
         self._ping_event = asyncio.Event()
         self._ping_t0: float = 0.0
         self.stats = EdgeStreamStats(robot_id=robot_id)
@@ -108,7 +118,34 @@ class EdgeVisionWsClient:
         if _is_loopback_ws(self.endpoint_url):
             kwargs["proxy"] = None
         self._ws = await websockets.connect(self.endpoint_url, **kwargs)
+        self._send_lock = asyncio.Lock()
+        self._ping_event = asyncio.Event()
         self._recv_task = asyncio.create_task(self._recv_loop())
+
+    async def _send_locked(self, data: str | bytes) -> None:
+        assert self._ws is not None
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
+        async with self._send_lock:
+            await self._ws.send(data)
+
+    def _record_sent_frame_ts(self, frame_id: int, ts_mono: float) -> None:
+        self._send_ts_by_frame[frame_id] = ts_mono
+        self._send_ts_by_frame.move_to_end(frame_id)
+        while len(self._send_ts_by_frame) > MAX_TRACKED_FRAME_TIMESTAMPS:
+            self._send_ts_by_frame.popitem(last=False)
+
+    async def _dispatch_cb(self, cb: Callable[[dict[str, Any]], Any] | None, payload: dict[str, Any]) -> None:
+        if cb is None:
+            return
+        try:
+            res = cb(payload)
+            if asyncio.iscoroutine(res):
+                await res
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
 
     async def _recv_loop(self) -> None:
         assert self._ws is not None
@@ -132,12 +169,15 @@ class EdgeVisionWsClient:
                     tracks = msg.get("compat_v2", {}).get("legacy_face", {}).get("tracks", [])
                     if tracks:
                         self.stats.legacy_face_hits += 1
+                    await self._dispatch_cb(self._on_gaze, msg)
                     if msg.get("feedback") is not None:
                         self.stats.feedback_received += 1
                         self.stats.last_feedback = msg["feedback"]
+                        await self._dispatch_cb(self._on_feedback, msg)
                 elif mtype == "vision_feedback":
                     self.stats.feedback_received += 1
                     self.stats.last_feedback = msg.get("feedback")
+                    await self._dispatch_cb(self._on_feedback, msg)
                 elif mtype == "error":
                     self.stats.errors.append(msg)
         except asyncio.CancelledError:
@@ -149,7 +189,7 @@ class EdgeVisionWsClient:
         assert self._ws is not None
         self._ping_event.clear()
         self._ping_t0 = time.perf_counter()
-        await self._ws.send(json.dumps({"type": "ping", "ts_ms": int(time.time() * 1000)}))
+        await self._send_locked(json.dumps({"type": "ping", "ts_ms": int(time.time() * 1000)}))
         try:
             await asyncio.wait_for(self._ping_event.wait(), timeout=timeout_s)
         except asyncio.TimeoutError:
@@ -158,22 +198,22 @@ class EdgeVisionWsClient:
 
     async def send_telemetry(self, tel: EmbeddedTelemetry, *, ack: bool = False) -> None:
         assert self._ws is not None
-        await self._ws.send(json.dumps({"type": "telemetry", "payload": tel.model_dump(), "ack": ack}))
+        await self._send_locked(json.dumps({"type": "telemetry", "payload": tel.model_dump(), "ack": ack}))
 
     async def send_stereo_packet(self, packet: PackedStereoPacket) -> None:
         assert self._ws is not None
         payload = pack_stereo_packet_to_ws_binary(packet, jpeg_quality=self.jpeg_quality)
-        self._send_ts_by_frame[packet.meta.frame_id] = time.perf_counter()
-        await self._ws.send(payload)
+        self._record_sent_frame_ts(packet.meta.frame_id, time.perf_counter())
+        await self._send_locked(payload)
         self.stats.frames_sent += 1
 
     async def send_asr(self, asr: AsrEvent) -> None:
         assert self._ws is not None
-        await self._ws.send(json.dumps({"type": "asr", "payload": asr.model_dump()}, ensure_ascii=False))
+        await self._send_locked(json.dumps({"type": "asr", "payload": asr.model_dump()}, ensure_ascii=False))
 
     async def send_directive(self, directive: VisionDirective) -> None:
         assert self._ws is not None
-        await self._ws.send(json.dumps({"type": "directive", "payload": directive.model_dump()}, ensure_ascii=False))
+        await self._send_locked(json.dumps({"type": "directive", "payload": directive.model_dump()}, ensure_ascii=False))
 
     async def close(self) -> None:
         if self._ws is not None:

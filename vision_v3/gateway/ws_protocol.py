@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import io
 import json
 import struct
@@ -45,6 +46,13 @@ except Exception:  # pragma: no cover - optional dependency
     _cv2 = None  # type: ignore[assignment]
 
 MAX_BINARY_HEADER_BYTES = 65536
+MAX_BG_TASKS_PER_CONN = 16
+MAX_DEDUP_KEYS = 256
+
+
+def _feedback_dedup_key(fb: VisionFeedback) -> tuple[Any, ...]:
+    """Stable business dedup key (avoids Python ``id()`` address reuse after GC)."""
+    return (fb.frame_id, fb.generated_ts_ms, fb.trigger, fb.utterance_id, fb.request_id)
 
 
 def decode_jpeg_bytes_to_bgr(raw: bytes) -> np.ndarray:
@@ -129,12 +137,22 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
     await websocket.accept()
     send_lock = asyncio.Lock()
     closed = False
-    pushed_feedback_ids: set[int] = set()
+    pushed_keys_order: deque[tuple[Any, ...]] = deque()
+    pushed_keys_set: set[tuple[Any, ...]] = set()
     bg_tasks: set[asyncio.Task[Any]] = set()
 
     # Latest-frame-wins 1-slot mailbox so slow GPU spikes drop stale frames instead of queueing lag
     latest_frame_slot: dict[str, Any] = {"item": None, "dropped": 0}
     frame_ready = asyncio.Event()
+
+    def _remember_pushed(key: tuple[Any, ...]) -> None:
+        if key in pushed_keys_set:
+            return
+        pushed_keys_set.add(key)
+        pushed_keys_order.append(key)
+        while len(pushed_keys_order) > MAX_DEDUP_KEYS:
+            old = pushed_keys_order.popleft()
+            pushed_keys_set.discard(old)
 
     async def safe_send(payload: dict[str, Any]) -> bool:
         nonlocal closed
@@ -156,14 +174,10 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
             msg["request_id"] = request_id
         await safe_send(msg)
 
-    async def push_feedback(snapshot: WorldSnapshot | None, fb: VisionFeedback, *, source: str) -> None:
-        fb_id = id(fb)
-        if fb_id in pushed_feedback_ids:
-            return
-        pushed_feedback_ids.add(fb_id)
-        if len(pushed_feedback_ids) > 128:
-            pushed_feedback_ids.clear()
-            pushed_feedback_ids.add(fb_id)
+    async def push_feedback(snapshot: WorldSnapshot | None, fb: VisionFeedback, *, source: str) -> bool:
+        fb_key = _feedback_dedup_key(fb)
+        if fb_key in pushed_keys_set:
+            return True
         payload: dict[str, Any] = {
             "type": "vision_feedback",
             "robot_id": rid,
@@ -172,17 +186,29 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
         }
         if snapshot is not None and session.compat_adapter is not None:
             payload["compat_v2"] = {"visualllm_v2": session.compat_adapter.visualllm_v2(snapshot, fb)}
-        await safe_send(payload)
+        sent = await safe_send(payload)
+        if sent:
+            _remember_pushed(fb_key)
+        return sent
 
-    async def on_async_feedback(snapshot: WorldSnapshot, fb: VisionFeedback) -> None:
-        await push_feedback(snapshot, fb, source="async_frame")
+    async def on_async_feedback(snapshot: WorldSnapshot, fb: VisionFeedback) -> bool:
+        return await push_feedback(snapshot, fb, source="async_frame")
 
     session.set_async_feedback_handler(on_async_feedback)
 
-    def spawn_bg(coro: Any) -> None:
+    async def spawn_bg(coro: Any, *, request_id: str | None = None) -> bool:
+        if len(bg_tasks) >= MAX_BG_TASKS_PER_CONN:
+            coro.close()
+            await push_error(
+                "too_many_inflight_requests",
+                f"exceeded max {MAX_BG_TASKS_PER_CONN} concurrent background requests",
+                request_id=request_id,
+            )
+            return False
         task = asyncio.create_task(coro)
         bg_tasks.add(task)
         task.add_done_callback(bg_tasks.discard)
+        return True
 
     def enqueue_frame(meta: StereoFrameMeta, raw_jpeg: bytes, received_ts_ms: int) -> None:
         if latest_frame_slot["item"] is not None:
@@ -215,11 +241,13 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                 compat = dict(step.compat_v2)
                 fb_obj = step.feedback
                 # Avoid re-sending a feedback that was already pushed instantaneously by on_async_feedback
-                if fb_obj is not None and id(fb_obj) in pushed_feedback_ids:
-                    fb_obj = None
-                    compat.pop("visualllm_v2", None)
-                elif fb_obj is not None:
-                    pushed_feedback_ids.add(id(fb_obj))
+                if fb_obj is not None:
+                    fb_key = _feedback_dedup_key(fb_obj)
+                    if fb_key in pushed_keys_set:
+                        fb_obj = None
+                        compat.pop("visualllm_v2", None)
+                    else:
+                        _remember_pushed(fb_key)
 
                 out_msg: dict[str, Any] = {
                     "type": "gaze_target",
@@ -247,7 +275,8 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
         try:
             fb = await session.handle_asr(asr_event)
             if fb is not None:
-                await push_feedback(session.frame_ring.latest(), fb, source="asr")
+                snap = session.frame_ring.get_by_frame_id(fb.frame_id) or session.frame_ring.latest()
+                await push_feedback(snap, fb, source="asr")
             else:
                 await safe_send(
                     {
@@ -284,10 +313,10 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                 raw_bytes: bytes = msg["bytes"]
                 try:
                     header, jpeg_bytes = unpack_ws_binary_frame(raw_bytes)
+                    tel_obj: EmbeddedTelemetry | None = None
                     tel_raw = header.get("telemetry")
                     if isinstance(tel_raw, dict):
-                        tel = EmbeddedTelemetry.model_validate(_validate_robot_id(tel_raw))
-                        session.update_telemetry(tel)
+                        tel_obj = EmbeddedTelemetry.model_validate(_validate_robot_id(tel_raw))
                     meta_raw = (
                         header["meta"]
                         if isinstance(header.get("meta"), dict)
@@ -297,6 +326,8 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                 except Exception as exc:
                     await push_error("invalid_binary_frame", str(exc))
                     continue
+                if tel_obj is not None:
+                    session.update_telemetry(tel_obj)
                 enqueue_frame(meta, jpeg_bytes, recv_ms)
                 continue
 
@@ -326,9 +357,10 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                     await push_error("invalid_telemetry", str(exc))
             elif kind == "frame":
                 try:
+                    tel_obj = None
                     tel_raw = data.get("telemetry")
                     if isinstance(tel_raw, dict):
-                        session.update_telemetry(EmbeddedTelemetry.model_validate(_validate_robot_id(tel_raw)))
+                        tel_obj = EmbeddedTelemetry.model_validate(_validate_robot_id(tel_raw))
                     meta_raw = data.get("meta")
                     if not isinstance(meta_raw, dict):
                         raise ValueError("missing 'meta' object in frame message")
@@ -340,6 +372,8 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                 except Exception as exc:
                     await push_error("invalid_frame", str(exc))
                     continue
+                if tel_obj is not None:
+                    session.update_telemetry(tel_obj)
                 enqueue_frame(meta, raw_jpeg, recv_ms)
             elif kind == "asr":
                 try:
@@ -349,7 +383,7 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                 except Exception as exc:
                     await push_error("invalid_asr", str(exc))
                     continue
-                spawn_bg(_run_asr(asr_ev))
+                await spawn_bg(_run_asr(asr_ev))
             elif kind == "directive":
                 try:
                     body = data.get("payload") if isinstance(data.get("payload"), dict) else data
@@ -358,7 +392,7 @@ async def handle_robot_websocket(websocket: WebSocket, robot_id: str, mgr: Sessi
                 except Exception as exc:
                     await push_error("invalid_directive", str(exc))
                     continue
-                spawn_bg(_run_directive(directive))
+                await spawn_bg(_run_directive(directive), request_id=directive.request_id)
             else:
                 await push_error("unknown_message_type", f"unsupported type: {kind!r}")
     except WebSocketDisconnect:

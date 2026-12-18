@@ -54,28 +54,33 @@ if "!MISSING_ENG!"=="1" (
     exit /b 1
 )
 
-REM 2. Check live Qwen4 slow-layer endpoint (bypassing Windows proxy for loopback)
-"%PYTHON_EXE%" -c "import urllib.request, sys; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); sys.exit(0 if op.open('http://127.0.0.1:8888/health', timeout=3).status==200 else 1)" >nul 2>&1
+REM 2. Check live Qwen4 slow-layer endpoint (derived from SERVER_CONFIG or QWEN4_HEALTH_URL, bypassing proxy)
+if "%QWEN4_HEALTH_URL%"=="" (
+    for /f "usebackq delims=" %%U in (`"%PYTHON_EXE%" -c "import json, urllib.parse; cfg=json.load(open(r'%SERVER_CONFIG%', encoding='utf-8')); base=cfg.get('semantic_vlm',{}).get('base_url','http://127.0.0.1:8888/v1'); u=urllib.parse.urlparse(base); print(f'{u.scheme or \"http\"}://{u.netloc or \"127.0.0.1:8888\"}/health')" 2^>nul`) do set "QWEN4_HEALTH_URL=%%U"
+)
+if "%QWEN4_HEALTH_URL%"=="" set "QWEN4_HEALTH_URL=http://127.0.0.1:8888/health"
+
+"%PYTHON_EXE%" -c "import urllib.request, sys; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); sys.exit(0 if op.open(sys.argv[1], timeout=3).status==200 else 1)" "%QWEN4_HEALTH_URL%" >nul 2>&1
 if not errorlevel 1 goto qwen4_ready
 
 if "!LAUNCH_QWEN4!"=="1" goto start_qwen4
-echo [WARN] Qwen4 slow-layer not reachable at http://127.0.0.1:8888/health.
+echo [WARN] Qwen4 slow-layer not reachable at %QWEN4_HEALTH_URL%.
 echo        Start it with scripts\start_qwen4_5090.bat or re-run with --with-qwen4.
 goto after_qwen4
 
 :start_qwen4
-echo [VisionV3-5090] Starting Qwen4-35B-A3B on 0.0.0.0:8888 in background window...
+echo [VisionV3-5090] Starting Qwen4-35B-A3B in background window...
 start "Qwen4-35B-A3B-5090" cmd /c "%REPO_DIR%\scripts\start_qwen4_5090.bat" mode_a
-echo [VisionV3-5090] Waiting for Qwen4 /health to become ready, up to 180s...
-"%PYTHON_EXE%" -c "import time, urllib.request, sys; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); t0=time.time(); exec('while time.time()-t0<180:\n try:\n  if op.open(\"http://127.0.0.1:8888/health\", timeout=3).status==200: sys.exit(0)\n except Exception: pass\n time.sleep(2)\nsys.exit(1)')"
+echo [VisionV3-5090] Waiting for %QWEN4_HEALTH_URL% to become ready, up to 180s...
+"%PYTHON_EXE%" -c "import time, urllib.request, sys; url=sys.argv[1]; op=urllib.request.build_opener(urllib.request.ProxyHandler({})); t0=time.time(); exec('while time.time()-t0<180:\n try:\n  if op.open(url, timeout=3).status==200: sys.exit(0)\n except Exception: pass\n time.sleep(2)\nsys.exit(1)')" "%QWEN4_HEALTH_URL%"
 if errorlevel 1 (
-    echo [ERROR] Timed out waiting for Qwen4 on http://127.0.0.1:8888/health
+    echo [ERROR] Timed out waiting for Qwen4 on %QWEN4_HEALTH_URL%
     popd
     exit /b 1
 )
 
 :qwen4_ready
-echo [VisionV3-5090] Qwen4 slow-layer READY at http://127.0.0.1:8888/v1
+echo [VisionV3-5090] Qwen4 slow-layer READY at %QWEN4_HEALTH_URL%
 
 :after_qwen4
 REM 3. Strict config preflight check

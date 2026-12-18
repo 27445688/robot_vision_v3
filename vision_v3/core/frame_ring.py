@@ -58,6 +58,14 @@ class FrameRing(Generic[T]):
         with self._lock:
             return self._items[-1] if self._items else None
 
+    def get_by_frame_id(self, frame_id: int) -> T | None:
+        """Return the newest buffered snapshot matching ``frame_id``, if still in the ring."""
+        with self._lock:
+            for item in reversed(self._items):
+                if item.frame.frame_id == frame_id:
+                    return item
+        return None
+
     def shows_after(self, min_device_ts_ms: int, *, require_head_still: bool = False) -> T | None:
         """Return newest snapshot captured at or after ``min_device_ts_ms``."""
         with self._lock:

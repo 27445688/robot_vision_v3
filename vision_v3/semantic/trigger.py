@@ -32,6 +32,7 @@ class SemanticTriggerPolicy:
         *,
         now_ms: int,
         thresholds: SemanticTriggerThresholds,
+        commit: bool = True,
     ) -> SemanticTriggerDecision:
         text = asr.text.strip()
         if len(text) < thresholds.asr_min_chars:
@@ -42,8 +43,9 @@ class SemanticTriggerPolicy:
             # Only pre-trigger on partial ASR when it contains explicit visual deictic keywords
             if not any(kw in text for kw in thresholds.visual_trigger_keywords):
                 return SemanticTriggerDecision(False, reason="partial_asr_non_visual")
-        self._last_utterance_id = asr.utterance_id
-        self._last_vlm_ms = now_ms
+        if commit:
+            self._last_utterance_id = asr.utterance_id
+            self._last_vlm_ms = now_ms
         return SemanticTriggerDecision(
             True,
             trigger="asr",

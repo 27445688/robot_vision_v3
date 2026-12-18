@@ -100,6 +100,15 @@ class RobotSession:
         self._pending_async_feedback: tuple[WorldSnapshot, VisionFeedback] | None = None
         self._last_active_mono: float = time.monotonic()
         self._frames_processed: int = 0
+        self._frame_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._frame_lock: asyncio.Lock | None = None
+
+    def _get_frame_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._frame_lock_loop is not loop or self._frame_lock is None:
+            self._frame_lock_loop = loop
+            self._frame_lock = asyncio.Lock()
+        return self._frame_lock
 
     @property
     def last_active_mono(self) -> float:
@@ -176,6 +185,11 @@ class RobotSession:
         return False
 
     async def process_frame(self, frame: StereoFrame) -> FrameStepResult:
+        """Process one frame for this robot (serialized per-robot across reconnects/HTTP+WS)."""
+        async with self._get_frame_lock():
+            return await self._process_frame_locked(frame)
+
+    async def _process_frame_locked(self, frame: StereoFrame) -> FrameStepResult:
         self._last_active_mono = time.monotonic()
         cal = self.calibration_store.current
         span = PipelineSpan(robot_id=self.robot_id, frame_id=frame.frame_id, trigger="frame")
@@ -408,12 +422,20 @@ class RobotSession:
                                     calibration=cal,
                                 )
                             self._last_feedback = fb
-                            self._pending_async_feedback = (snapshot, fb)
                             self.clock_recorder.commit(bg_span)
-                            if self._on_async_feedback is not None:
-                                maybe_coro = self._on_async_feedback(snapshot, fb)
-                                if asyncio.iscoroutine(maybe_coro):
-                                    await maybe_coro
+                            delivered = False
+                            handler = self._on_async_feedback
+                            if handler is not None:
+                                try:
+                                    maybe_coro = handler(snapshot, fb)
+                                    res = await maybe_coro if asyncio.iscoroutine(maybe_coro) else maybe_coro
+                                    delivered = True if res is None else bool(res)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    delivered = False
+                            if not delivered:
+                                self._pending_async_feedback = (snapshot, fb)
                         except asyncio.CancelledError:
                             raise
                         except Exception:
@@ -472,6 +494,13 @@ class RobotSession:
         cal = self.calibration_store.current
         self.attention.update_asr(asr)
 
+        # Fast side-effect-free precheck rejects empty/partial/duplicate ASR immediately without waiting 250ms
+        pre_trig = self.trigger_policy.evaluate_asr(
+            asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger, commit=False
+        )
+        if not pre_trig.should_run:
+            return None
+
         # Align frame with ASR timestamp before committing trigger timestamps so an empty ring never suppresses scene_change
         snapshot = self.frame_ring.shows_after(max(0, asr.ts_ms - 250))
         if snapshot is None:
@@ -485,7 +514,9 @@ class RobotSession:
         if snapshot is None:
             return None
 
-        trig = self.trigger_policy.evaluate_asr(asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger)
+        trig = self.trigger_policy.evaluate_asr(
+            asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger, commit=True
+        )
         if not trig.should_run:
             return None
 
