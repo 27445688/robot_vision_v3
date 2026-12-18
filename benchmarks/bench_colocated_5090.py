@@ -28,11 +28,21 @@ from vision_v3.core.types import StereoFrame
 from vision_v3.session.manager import SessionManager
 
 
-def _make_stereo_pair(bgr: np.ndarray, shift_px: int = 20) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize a rectified right-eye image shifted left by ``shift_px`` (positive disparity)."""
-    right = np.zeros_like(bgr)
-    right[:, :-shift_px] = bgr[:, shift_px:]
-    right[:, -shift_px:] = bgr[:, -1:]
+def _make_stereo_pair(bgr: np.ndarray, shift_px: int = 20, relief_px: float = 3.5) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize a rectified right-eye image with base ``shift_px`` plus smooth 3D face/body relief.
+
+    A purely uniform shift creates a flat 2D photo plane (depth_std ~ 0.002m), which is rightly
+    rejected by stereo 3D anti-spoofing liveness. Adding realistic 3D head/torso disparity curvature
+    (~3.5px relief) preserves ~2.0m mean depth while testing genuine live 3D stereo tracking.
+    """
+    hh, ww = bgr.shape[:2]
+    yy, xx = np.mgrid[0:hh, 0:ww].astype(np.float32)
+    disp = float(shift_px) + float(relief_px) * (
+        np.exp(-(((xx - ww * 0.34) / (ww * 0.08)) ** 2 + ((yy - hh * 0.28) / (hh * 0.14)) ** 2))
+        + np.exp(-(((xx - ww * 0.68) / (ww * 0.08)) ** 2 + ((yy - hh * 0.35) / (hh * 0.14)) ** 2))
+    )
+    map_x = np.clip(xx + disp, 0.0, float(ww - 1)).astype(np.float32)
+    right = cv2.remap(bgr, map_x, yy, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return bgr.copy(), right
 
 

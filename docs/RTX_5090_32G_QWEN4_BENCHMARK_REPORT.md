@@ -176,3 +176,25 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
 
 > **工程结论**：当前单模块 `DetPose(b=8)` 已达 **`206.0 FPS`**；单卡同跑 `Qwen4-35B-A3B` 稳态下限主要受 **Windows WDDM 双进程 CUDA 上下文时间片调度**制约（`llama-server.exe` 与 `python.exe` 竞争 GPU 时间片），单卡 10 台稳态已达 **`63.5 FPS`（~`6.4 FPS/台`）+ `Qwen4 E2E P50 = 702.5 ms` + `4.46 GiB` 显存余量**。若未来二期需要单卡 10–16 台机器人在全速 `15–20 FPS/台` 下零抖动运行，可通过原生 Linux + CUDA MPS（或将慢层 Qwen4 与快层拆卡）直接释放 `200+ FPS` 算力上限。
 
+---
+
+## 7. `3b410af` 生产加固复验 & 双向 WebSocket 网关 + `edge_sender` 真机联调
+
+### 7.1 `3b410af` 回归复验结论（RTX 5090 实测）
+- **OSNet RGB 归一化修复**：`_preprocess_osnet_crops()` 与标准 ImageNet RGB FP32 误差 `4.77e-07`，TRT FP16 vs ONNX FP32 余弦相似度 **`0.999978 / 0.999977`**。
+- **3D 活体防欺骗 & `face68` 跳帧连续性**：纯平面平移图（深度标准差 `0.0018–0.0028 m < 0.015 m`）被精准拦截；真实 3D 曲面视差下 FaceReID 跳帧率 **`93%–94%`**，跳过帧通过 RTMW `face68` 合成人脸框实现 `legacy_face` **`100%`（15/15）零闪断**。
+- **`async_frame_semantic` 吐出与显存归还**：`FrameStepResult.feedback`、`visualllm_v2`、`on_async_feedback` 回调均触发；`SessionManager.aclose()` 进程内即时释放 `4,108 MiB`，网关退出后显存精准归还至 Qwen4 单跑基线（`23,315 → 28,107 → 23,315 MiB`，0 MiB 泄漏）。
+- **真 3D 视差 4/8/10 机混部回归**（`bench_colocated_5090_v2.json`，16 帧/机）：`4 / 8 / 10` 机聚合帧率 **`52.8 / 63.5 / 65.7 FPS`**（单机 `13.2 / 7.9 / 6.6 FPS`，`FaceSkip 94%`，3D 深度 `2.029 m`，Qwen4 姓名绑定 `100%`，剩余显存 `4,500 MiB`）。
+
+### 7.2 双向 WebSocket 网关（`WS /ws/v3/robot/{robot_id}`）与真机 `edge_sender` 联调
+- **新增组件**：
+  - `vision_v3/gateway/ws_protocol.py` + `vision_v3/gateway/http_api.py`：提供 `WS /ws/v3/robot/{robot_id}`，支持零 Base64 二进制帧（`[4B header_len][JSON header][JPEG bytes]`）、JSON/Base64 回退、1-slot 最新帧防堆积邮箱、OpenCV SIMD JPEG 解码、服务端 `lifespan` 启动期 `SharedGpuInferencePool.warmup()` 预加载（消除首帧 850ms 冷启动），以及实时串行下推 `gaze_target` 与异步 `vision_feedback`。
+  - `edge_sender/ws_client.py`：嵌入式/桌面异步二进制 SxS 推流客户端与压测 CLI。
+  - `scripts/start_vision_v3_5090.bat`：RTX 5090 一键启动脚本（自动核验 6 引擎 + Qwen4 `/health` + 严格配置预检 + 拉起 HTTP/WebSocket 网关；支持 `--with-qwen4`）。
+- **真机端到端联调实测**（通过 `scripts\start_vision_v3_5090.bat` 实启完整网关 + `edge_sender.ws_client` 实连）：
+  - **启动预热耗时**：`2.9 s`（6 个 TensorRT FP16 引擎全部预热就绪，`/api/v3/health/vlm` 返回 `ok: true`）。
+  - **单机 15 FPS 二进制 SxS 推流 + 实时 Qwen4**：发送 `15` 帧 → 收到 `15/15` `gaze_target`（**`0` 丢帧、`0` 报错**），**`gaze_rtt P50 / P95 = 58.24 / 95.88 ms`**，`legacy_face` 连续率 **`15/15 (100%)`**，3D 距离 `2.029 m`，实时推送 Qwen4 语义反馈（`vlm_ms = 1,051 ms`，姓名绑定 `（张三）`/`（李四）`）。
+  - **4 机并发 12 FPS/台（48 FPS 总上行）+ 4× Qwen4 ASR**：发送 `64` 帧 → 收到 `61` `gaze_target`（`3` 帧由 1-slot 邮箱平滑丢弃保低延迟，`0` 报错），**`gaze_rtt P50 / P95 = 107.44 / 172.87 ms`**，`legacy_face` 连续率 **`61/61 (100%)`**，实时推送 `6` 条 `vision_feedback`（含 `scene_change` + `asr` 绑定答复）。
+  - **全栈显存闭环**：Qwen4 基线 `23,317 MiB` → 网关+6引擎+4机WS+Qwen4 活跃峰值 **`28,029 MiB`（`+4,712 MiB`，余 `4,578 MiB`）** → 关停后 **`23,318 MiB`（`+1 MiB` 零泄漏）**。
+
+

@@ -109,6 +109,19 @@ class RobotSession:
         self._last_active_mono = time.monotonic()
         self.attention.update_telemetry(telemetry)
 
+    def set_async_feedback_handler(
+        self, handler: Callable[[WorldSnapshot, VisionFeedback], Any] | None
+    ) -> None:
+        """Register or replace the real-time async feedback push callback (e.g. WebSocket)."""
+        self._on_async_feedback = handler
+
+    def clear_async_feedback_handler(
+        self, handler: Callable[[WorldSnapshot, VisionFeedback], Any]
+    ) -> None:
+        """Clear callback only if it is still the active handler (safe across WS reconnects)."""
+        if self._on_async_feedback is handler:
+            self._on_async_feedback = None
+
     def _should_run_face_reid(
         self,
         det_out: DetPoseRawOutput,
@@ -459,11 +472,7 @@ class RobotSession:
         cal = self.calibration_store.current
         self.attention.update_asr(asr)
 
-        trig = self.trigger_policy.evaluate_asr(asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger)
-        if not trig.should_run:
-            return None
-
-        # Use FrameRing.shows_after / wait_after to align frame with ASR timestamp
+        # Align frame with ASR timestamp before committing trigger timestamps so an empty ring never suppresses scene_change
         snapshot = self.frame_ring.shows_after(max(0, asr.ts_ms - 250))
         if snapshot is None:
             snapshot = await self.frame_ring.wait_after(
@@ -474,6 +483,10 @@ class RobotSession:
         if snapshot is None:
             snapshot = self.frame_ring.latest()
         if snapshot is None:
+            return None
+
+        trig = self.trigger_policy.evaluate_asr(asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger)
+        if not trig.should_run:
             return None
 
         span = PipelineSpan(robot_id=self.robot_id, frame_id=snapshot.frame.frame_id, trigger="asr")

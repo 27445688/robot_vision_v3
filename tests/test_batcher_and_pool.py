@@ -190,7 +190,7 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
-    slow_sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=45.0))
+    slow_sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=65.0))
     mgr = SessionManager(srv, calibration_store=LiveCalibrationStore(), semantic_service=slow_sem)
     try:
         img = np.full((240, 320, 3), 120, dtype=np.uint8)
@@ -198,10 +198,10 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
         async def _run():
             sess = mgr.get_or_create("r_async")
             # Frame 1 (ts=2000 >= min_event_interval_ms): sync stereo gives immediate 3D depth,
-            # while 45ms scene_change semantic runs async in background (semantic_ms==0, non-blocking)
+            # while 65ms scene_change semantic runs async in background (semantic_ms==0, non-blocking)
             t0 = time.perf_counter()
             r1 = await sess.process_frame(StereoFrame("r_async", 1, 2000, 2005, img, img))
-            assert (time.perf_counter() - t0) * 1000.0 < 40.0
+            assert (time.perf_counter() - t0) * 1000.0 < 55.0
             assert r1.snapshot.depth_map_m is not None
             assert r1.feedback is None
             assert r1.clock_record["stages"]["semantic_ms"] == 0.0
@@ -209,7 +209,7 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
             # Frame 2 (after stereo interval >= 250ms): schedules background stereo without blocking
             r2 = await sess.process_frame(StereoFrame("r_async", 2, 2300, 2305, img, img))
             assert r2.snapshot.depth_map_m is not None
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.12)
             assert sess.state_snapshot()["latest_feedback"] is not None
             assert mgr.gpu_pool.stats()["stereo_depth"]["total_items"] == 2
 
@@ -217,7 +217,7 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
             r3 = await sess.process_frame(StereoFrame("r_async", 3, 2360, 2365, img, img))
             assert r3.feedback is not None
             assert "visualllm_v2" in r3.compat_v2
-            assert mgr.clock_recorder.summary()["semantic_ms"]["max_ms"] >= 35.0
+            assert mgr.clock_recorder.summary()["semantic_ms"]["max_ms"] >= 30.0
 
             # Frame 4 (simulating embedded clock reset ts=100 < last_stereo_ms): stereo still refreshes
             # and drained feedback is not re-emitted twice

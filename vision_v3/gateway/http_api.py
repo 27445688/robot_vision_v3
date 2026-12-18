@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import base64
-import io
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
-from PIL import Image
+from fastapi import FastAPI, HTTPException, WebSocket
 from pydantic import BaseModel, Field
 
 from vision_v3.contracts.messages import (
@@ -22,6 +20,7 @@ from vision_v3.contracts.messages import (
     export_json_schemas,
 )
 from vision_v3.core.types import StereoFrame
+from vision_v3.gateway.ws_protocol import decode_jpeg_b64_to_bgr, handle_robot_websocket
 from vision_v3.perception.stereo import split_sxs_stereo
 from vision_v3.session.manager import SessionManager
 
@@ -44,10 +43,7 @@ class FaceDeleteRequest(BaseModel):
 
 
 def _decode_jpeg_b64_to_bgr(data_b64: str) -> np.ndarray:
-    raw = base64.b64decode(data_b64)
-    with Image.open(io.BytesIO(raw)) as img:
-        rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
-    return rgb[:, :, ::-1].copy()
+    return decode_jpeg_b64_to_bgr(data_b64)
 
 
 def create_app(manager: SessionManager | None = None) -> FastAPI:
@@ -55,6 +51,7 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await asyncio.to_thread(mgr.gpu_pool.warmup)
         try:
             yield
         finally:
@@ -183,5 +180,11 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
     def delete_face(payload: FaceDeleteRequest) -> dict[str, Any]:
         result = mgr.gallery_manager.delete(tenant_id=payload.tenant_id, face_id=payload.face_id)
         return {"ok": True, "result": result}
+
+    # --- Bidirectional Real-Time Robot WebSocket (Embedded Uplink + 30Hz Gaze & Async VLM Downlink) ---
+
+    @app.websocket("/ws/v3/robot/{robot_id}")
+    async def robot_websocket(websocket: WebSocket, robot_id: str) -> None:
+        await handle_robot_websocket(websocket, robot_id, mgr)
 
     return app

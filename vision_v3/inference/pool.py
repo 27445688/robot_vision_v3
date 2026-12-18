@@ -132,6 +132,13 @@ class SharedGpuInferencePool:
         stereo_res = await stereo_task if stereo_task is not None else None
         return FastPassOutput(det_pose=det_res, face_reid=face_res, stereo_depth=stereo_res)
 
+    def warmup(self) -> None:
+        """Eagerly load GPU backends at gateway startup to eliminate first-frame cold start."""
+        for backend in (self.det_pose_backend, self.face_reid_backend, self.stereo_backend):
+            loader = getattr(backend, "load", None)
+            if callable(loader):
+                loader()
+
     def stats(self) -> dict[str, object]:
         return {
             "det_pose": self.det_pose_batcher.stats(),

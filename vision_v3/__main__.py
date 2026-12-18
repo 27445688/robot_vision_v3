@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         reg = load_robot_registry(args.robots)
         mgr = SessionManager(srv, calibration_store=cal, robot_registry=reg)
         app = create_app(mgr)
-        uvicorn.run(app, host=srv.service.host, port=srv.service.port)
+        uvicorn.run(app, host=srv.service.host, port=srv.service.port, ws_max_size=16 * 1024 * 1024)
         return 0
 
     return 1
