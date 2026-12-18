@@ -209,5 +209,21 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
   - 大脑直发 ASR → Qwen4 实测 **`601.64 ms`** 完成并同步广播至大脑与机器人两端（`（张三）手里的杯子是蓝灰色的，很好看`）；
   - 大脑直发 `look_at(李四)` → 机器人即时收到 `gaze_target(target=李四, mode=directive, dist=2.024m)` 推送；关停显存回落至 Qwen4 基线无泄漏。
 
+### 7.4 `9858e28` 实机复验 & 阶段 B（`edge_sender` 重连/UVC 推流 + 5090 看门狗自启守护）
+- **`9858e28` 实机复验（`brain_sdk` + `/api/v3/metrics` + OpenAPI 鉴权）**：
+  - OpenAPI 保护：开启 `VISION_V3_API_TOKEN` 后 `/docs`、`/redoc`、`/openapi.json` 未授权均返回 `401`，携带 Bearer 返回 `200`；
+  - `python -m brain_sdk.ws_client --look-at 李四 --ask 桌上有什么` + `edge_sender.ws_client` 实测三端联动：`ping_rtt_ms = 0.74 ms`，`gaze_summary_received = 4`，`look_at(李四)` 成功命中并切换注视，`ask_vision` 实时调用 Qwen4 回答桌面物体（`errors = []`）；
+  - `/api/v3/metrics?format=prometheus` 实测输出 `41` 行 Prometheus 指标（含 `vision_v3_frames_processed_total`、`vision_v3_face_reid_skip_rate = 0.875`、`vision_v3_gpu_pool_last_infer_ms{branch="det_pose"} = 18.721`），关停后显存精确归还至基线（`23,313 → 23,313 MiB`，`0 MiB` 泄漏）。
+- **阶段 B 新增能力**：
+  - **`edge_sender/ws_client.py`**：`EdgeVisionWsClient` 补齐与 `BrainVisionWsClient` 对等的指数退避自动重连（`auto_reconnect / reconnect_min_s / reconnect_max_s`）、心跳保活与半开连接自动断开重连（`heartbeat_interval_s`）、断线期平滑丢帧不阻塞 30Hz 采集环（`drop_if_disconnected=True`）及离线单测注入接口 `connector`；
+  - **`edge_sender/uvc_camera.py`**：新增真实 USB/UVC 相机采集推流模块（`OpenCvUvcSource` 支持硬件同步 `sxs`、双摄 `dual` 与单摄 `mono`，含 MJPG/尺寸适配/`--swap-eyes`；`StereoCameraStreamer` 支持 FPS 节拍控制、USB 读帧异常自动 `close+open` 恢复与遥测注入；CLI 入口 `python -m edge_sender.uvc_camera`）；
+  - **5090 看门狗与 Windows 开机自启脚本**：`scripts/watchdog_5090.py` + `scripts/run_watchdog_5090.bat` + `scripts/install_autostart_5090.bat` / `uninstall_autostart_5090.bat`（顺序守护 `Qwen4 8888 → Vision V3 8780`、已运行外部实例无重复拉起自动收编、异常退出/健康检查连续失败按指数退避自动拉起、Windows 进程树级清理 `taskkill /F /T`、`10 MB × 5` 线程安全日志轮转，以及清除任务计划程序默认 72 小时超时限制）。
+- **阶段 B RTX 5090 实机端到端崩溃自愈联调实测**：
+  - `watchdog_5090.py` 自动收编常驻 `Qwen4 (8888)`（`0` 重复启动）并拉起全 GPU `Vision V3`（`5.05 s` 含 6 引擎预热就绪）；
+  - `StereoCameraStreamer` 模拟 2 帧 USB 读帧故障触发自动重开恢复（`camera_reopens = 1`），`10/10` 帧稳定推流并收到 `gaze_target`（3D 距离 `2.024 m`、`ping = 0.78 ms`）及 Qwen4 语义反馈；
+  - 实杀 `Vision V3` 子进程模拟线上崩溃 → 看门狗检测退出并在 `2.0 s` 退避后自动拉起新进程（3.0s 就绪），同时 `EdgeVisionWsClient` 自动重连（`reconnect_count = 1`，**崩溃到业务恢复总耗时 `7.52 s`**）并续传帧零报错；
+  - 优雅关停后 `Vision V3` 显存完全归还（`27,963 → 23,350 MiB`），外部常驻 `Qwen4 (8888)` 保持 `200 OK` 未受影响；全套跨平台单测扩展至 **50/50 passed**。
+
+
 
 
