@@ -33,17 +33,29 @@ from vision_v3.config import (
     StereoDepthPoolConfig,
 )
 from vision_v3.contracts.messages import AsrEvent
+from vision_v3.gateway.auth import check_http_auth, check_ws_auth
 from vision_v3.gateway.http_api import create_app
-from vision_v3.gateway.ws_protocol import handle_robot_websocket, unpack_ws_binary_frame
+from vision_v3.gateway.ws_protocol import (
+    handle_brain_websocket,
+    handle_robot_websocket,
+    unpack_ws_binary_frame,
+)
 from vision_v3.session.manager import SessionManager
 
 
 class _InMemoryWebSocket:
     """Minimal FastAPI/Starlette WebSocket test double backed by asyncio.Queues."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        headers: dict[str, str] | None = None,
+        query_params: dict[str, str] | None = None,
+    ) -> None:
         self._in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._out_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.headers: dict[str, str] = dict(headers or {})
+        self.query_params: dict[str, str] = dict(query_params or {})
         self.accepted = False
         self.closed = False
         self.close_code: int | None = None
@@ -335,6 +347,206 @@ def test_ws_reconnect_preserves_handler_and_partial_asr_short_circuits(tmp_path:
         await ws2.client_disconnect()
         await t2
         assert sess._on_async_feedback is None
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
+
+
+def test_optional_unified_http_and_ws_auth(tmp_path: Path, monkeypatch) -> None:
+    app, mgr = _make_test_app(tmp_path, async_semantic=True)
+    ws_paths = {getattr(r, "path", None) for r in app.routes}
+    assert "/ws/v3/brain/{robot_id}" in ws_paths
+
+    async def _asgi_get(path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str]]:
+        raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()]
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": raw_headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8780),
+        }
+        status_code = 500
+        resp_headers: dict[str, str] = {}
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            nonlocal status_code, resp_headers
+            if msg["type"] == "http.response.start":
+                status_code = int(msg["status"])
+                resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in msg.get("headers", [])}
+
+        await app(scope, receive, send)
+        return status_code, resp_headers
+
+    async def _run() -> None:
+        # 1. Auth env unset -> open for local dev
+        monkeypatch.delenv("VISION_V3_API_TOKEN", raising=False)
+        st, _ = await _asgi_get("/api/v3/schemas")
+        assert st == 200
+        assert check_http_auth({}, "VISION_V3_API_TOKEN") is True
+
+        # 2. Auth env set -> /health stays open, /api/v3/* and /ws/v3/* require matching token
+        monkeypatch.setenv("VISION_V3_API_TOKEN", "top-secret-5090")
+        st_health, _ = await _asgi_get("/health")
+        assert st_health == 200
+
+        st_no_auth, hdrs_401 = await _asgi_get("/api/v3/schemas")
+        assert st_no_auth == 401
+        assert hdrs_401.get("www-authenticate") == "Bearer"
+
+        st_bad, _ = await _asgi_get("/api/v3/schemas", {"Authorization": "Bearer wrong"})
+        assert st_bad == 401
+
+        st_bearer, _ = await _asgi_get("/api/v3/schemas", {"Authorization": "Bearer top-secret-5090"})
+        assert st_bearer == 200
+
+        st_apikey, _ = await _asgi_get("/api/v3/schemas", {"X-API-Key": "top-secret-5090"})
+        assert st_apikey == 200
+
+        # WS Robot & Brain reject unauthorized BEFORE accept with code 4401
+        ws_unauth = _InMemoryWebSocket()
+        await handle_robot_websocket(ws_unauth, "r_auth", mgr)  # type: ignore[arg-type]
+        assert ws_unauth.accepted is False and ws_unauth.close_code == 4401
+
+        ws_brain_bad = _InMemoryWebSocket(query_params={"token": "nope"})
+        await handle_brain_websocket(ws_brain_bad, "r_auth", mgr)  # type: ignore[arg-type]
+        assert ws_brain_bad.accepted is False and ws_brain_bad.close_code == 4401
+
+        # WS accepts Bearer header OR ?token= query param
+        ws_ok = _InMemoryWebSocket(headers={"Authorization": "Bearer top-secret-5090"})
+        assert check_ws_auth(ws_ok, "VISION_V3_API_TOKEN") is True
+        t_ok = asyncio.create_task(handle_brain_websocket(ws_ok, "r_auth", mgr))  # type: ignore[arg-type]
+        init_state = await ws_ok.client_recv_json()
+        assert ws_ok.accepted is True and init_state["type"] == "session_state"
+        await ws_ok.client_disconnect()
+        await t_ok
+
+        ws_q = _InMemoryWebSocket(query_params={"token": "top-secret-5090"})
+        t_q = asyncio.create_task(handle_robot_websocket(ws_q, "r_auth", mgr))  # type: ignore[arg-type]
+        await ws_q.client_send_json({"type": "ping", "ts_ms": 42})
+        assert (await ws_q.client_recv_json())["type"] == "pong"
+        await ws_q.client_disconnect()
+        await t_q
+
+    try:
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
+
+
+def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("VISION_V3_API_TOKEN", raising=False)
+    _app, mgr = _make_test_app(tmp_path, async_semantic=True)
+    face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
+    mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
+    left = np.full((240, 320, 3), 120, dtype=np.uint8)
+    right = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+    async def _run() -> None:
+        ws_robot = _InMemoryWebSocket()
+        ws_brain = _InMemoryWebSocket(query_params={"gaze_summary_hz": "2.0"})
+        t_robot = asyncio.create_task(handle_robot_websocket(ws_robot, "robot_3end", mgr))  # type: ignore[arg-type]
+        t_brain = asyncio.create_task(handle_brain_websocket(ws_brain, "robot_3end", mgr))  # type: ignore[arg-type]
+        try:
+            # 1. Brain receives initial session_state immediately on connect
+            init_msg = await ws_brain.client_recv_json()
+            assert init_msg["type"] == "session_state" and init_msg["robot_id"] == "robot_3end"
+
+            # 2. Robot streams binary SxS frame -> BOTH Robot and Brain receive real-time pushes!
+            pkt = build_stereo_packet(
+                robot_id="robot_3end",
+                frame_id=1,
+                device_ts_ms=2000,
+                left_bgr=left,
+                right_bgr=right,
+                doa_deg=0.0,
+                doa_confidence=0.95,
+                vad_active=True,
+            )
+            await ws_robot.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt))
+            r_msgs = [await ws_robot.client_recv_json(), await ws_robot.client_recv_json()]
+            assert {m["type"] for m in r_msgs} == {"gaze_target", "vision_feedback"}
+
+            b_msgs = [await ws_brain.client_recv_json(), await ws_brain.client_recv_json()]
+            b_by_type = {m["type"]: m for m in b_msgs}
+            assert set(b_by_type) == {"gaze_summary", "vision_feedback"}
+            assert b_by_type["gaze_summary"]["gaze_target"]["target_name"] == "王小明"
+            assert b_by_type["gaze_summary"]["people_count"] == 1
+            assert b_by_type["vision_feedback"]["source"] == "async_frame"
+
+            # 3. Brain sends ASR directly on Brain channel -> Brain AND Robot receive vision_feedback!
+            await ws_brain.client_send_json(
+                {
+                    "type": "asr",
+                    "payload": {
+                        "utterance_id": "brain_utt_1",
+                        "text": "你看看我手里这个杯子好看吗",
+                        "is_final": True,
+                        "ts_ms": 2050,
+                    },
+                }
+            )
+            b_asr = await ws_brain.client_recv_json()
+            assert b_asr["type"] == "vision_feedback" and b_asr["source"] == "asr"
+            assert b_asr["feedback"]["utterance_id"] == "brain_utt_1"
+            assert "（王小明）" in b_asr["feedback"]["semantic_answer"]
+
+            r_asr = await ws_robot.client_recv_json()
+            assert r_asr["type"] == "vision_feedback" and r_asr["source"] == "asr"
+            assert r_asr["feedback"]["utterance_id"] == "brain_utt_1"
+
+            # 4. Brain sends look_at directive -> Robot immediately receives gaze_target push!
+            await ws_brain.client_send_json(
+                {
+                    "type": "directive",
+                    "payload": {
+                        "request_id": "brain_dir_1",
+                        "action": "look_at",
+                        "target_name": "王小明",
+                        "ts_ms": 2100,
+                    },
+                }
+            )
+            b_dir_msgs = [await ws_brain.client_recv_json(), await ws_brain.client_recv_json()]
+            b_dir_types = {m["type"]: m for m in b_dir_msgs}
+            assert set(b_dir_types) == {"gaze_summary", "directive_result"}
+            assert b_dir_types["directive_result"]["result"]["ok"] is True
+            assert b_dir_types["gaze_summary"]["gaze_target"]["mode"] == "directive"
+
+            r_dir_gaze = await ws_robot.client_recv_json()
+            assert r_dir_gaze["type"] == "gaze_target" and r_dir_gaze["source"] == "directive"
+            assert r_dir_gaze["gaze_target"]["mode"] == "directive"
+            assert r_dir_gaze["gaze_target"]["request_id"] == "brain_dir_1"
+
+            # 5. Brain get_state & unsupported binary guard
+            await ws_brain.client_send_bytes(b"raw")
+            err = await ws_brain.client_recv_json()
+            assert err["type"] == "error" and err["code"] == "unsupported_binary"
+
+            await ws_brain.client_send_json({"type": "get_state"})
+            st_msg = await ws_brain.client_recv_json()
+            assert st_msg["type"] == "session_state" and st_msg["state"]["frames_processed"] == 1
+        finally:
+            await ws_robot.client_disconnect()
+            await ws_brain.client_disconnect()
+            await asyncio.gather(t_robot, t_brain)
+
+        # Zero listener leaks after both sockets close
+        sess = mgr.get_or_create("robot_3end")
+        assert sess._on_async_feedback is None
+        assert sess._feedback_listeners == []
+        assert sess._gaze_listeners == []
 
     try:
         asyncio.run(_run())

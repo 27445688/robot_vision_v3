@@ -197,4 +197,17 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
   - **4 机并发 12 FPS/台（48 FPS 总上行）+ 4× Qwen4 ASR**：发送 `64` 帧 → 收到 `61` `gaze_target`（`3` 帧由 1-slot 邮箱平滑丢弃保低延迟，`0` 报错），**`gaze_rtt P50 / P95 = 107.44 / 172.87 ms`**，`legacy_face` 连续率 **`61/61 (100%)`**，实时推送 `6` 条 `vision_feedback`（含 `scene_change` + `asr` 绑定答复）。
   - **全栈显存闭环**：Qwen4 基线 `23,317 MiB` → 网关+6引擎+4机WS+Qwen4 活跃峰值 **`28,029 MiB`（`+4,712 MiB`，余 `4,578 MiB`）** → 关停后 **`23,318 MiB`（`+1 MiB` 零泄漏）**。
 
+### 7.3 阶段 A：统一可选鉴权 & 大脑侧独立双向通道（`WS /ws/v3/brain/{robot_id}`）
+- **统一可选鉴权**（`vision_v3/gateway/auth.py`、`ServiceConfig.auth_token_env="VISION_V3_API_TOKEN"`）：
+  - 未配置环境变量时保持免鉴权兼容本地联调；配置后通过常时间 `hmac.compare_digest` 保护全部 `/api/v3/*`（`Authorization: Bearer` / `X-API-Key`，未授权 `401`）与 `/ws/v3/*`（Header 或 `?token=`，握手前 `4401` 拒绝），保留 `GET /health` 作为探活端点。
+- **大脑侧独立通道与多订阅广播**（`RobotSession.add_feedback_listener / add_gaze_listener`、`WS /ws/v3/brain/{robot_id}`）：
+  - 大脑后端直接连接 `WS /ws/v3/brain/{robot_id}?gaze_summary_hz=2.0`（支持 `asr`、`directive`、`get_state`、`ping`），无需经嵌入式机器人中转；
+  - 内置 1-slot 非阻塞 `gaze_summary` 邮箱（目标/模式/人数/事件变化即推 + 限频刷新，慢连接不阻塞 30Hz 快层）与全源实时 `vision_feedback` 广播；大脑下发的 `look_at`/`release_gaze` 指令实时反向推送至在线机器人 WS。
+- **RTX 5090 开启鉴权三端全链路真机实测**：
+  - 鉴权校验：`/health=200`、未授权 `/api/v3/*=401`、Bearer=`200`、未授权 Brain WS 握手拒绝；
+  - 机器人 15 FPS 二进制推流 → 大脑实时收到 `gaze_summary`（2 人、`2.024–2.029 m`）+ 异步 `vision_feedback`；
+  - 大脑直发 ASR → Qwen4 实测 **`601.64 ms`** 完成并同步广播至大脑与机器人两端（`（张三）手里的杯子是蓝灰色的，很好看`）；
+  - 大脑直发 `look_at(李四)` → 机器人即时收到 `gaze_target(target=李四, mode=directive, dist=2.024m)` 推送；关停显存回落至 Qwen4 基线无泄漏。
+
+
 

@@ -9,7 +9,8 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from vision_v3.contracts.messages import (
@@ -20,7 +21,12 @@ from vision_v3.contracts.messages import (
     export_json_schemas,
 )
 from vision_v3.core.types import StereoFrame
-from vision_v3.gateway.ws_protocol import decode_jpeg_b64_to_bgr, handle_robot_websocket
+from vision_v3.gateway.auth import check_http_auth
+from vision_v3.gateway.ws_protocol import (
+    decode_jpeg_b64_to_bgr,
+    handle_brain_websocket,
+    handle_robot_websocket,
+)
 from vision_v3.perception.stereo import split_sxs_stereo
 from vision_v3.session.manager import SessionManager
 
@@ -59,6 +65,18 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
 
     app = FastAPI(title="Robot Vision V3 Cloud Service", version="3.0.0-alpha.1", lifespan=_lifespan)
     app.state.manager = mgr
+
+    @app.middleware("http")
+    async def _optional_api_auth(request: Request, call_next: Any) -> Any:
+        # Keep GET /health open for liveness probes & launcher scripts; protect all /api/v3/* when token env is set
+        if request.url.path.startswith("/api/v3/"):
+            if not check_http_auth(request.headers, mgr.server_config.service.auth_token_env):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "unauthorized"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return await call_next(request)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -181,10 +199,14 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
         result = mgr.gallery_manager.delete(tenant_id=payload.tenant_id, face_id=payload.face_id)
         return {"ok": True, "result": result}
 
-    # --- Bidirectional Real-Time Robot WebSocket (Embedded Uplink + 30Hz Gaze & Async VLM Downlink) ---
+    # --- Bidirectional Real-Time Robot & Brain WebSockets ---
 
     @app.websocket("/ws/v3/robot/{robot_id}")
     async def robot_websocket(websocket: WebSocket, robot_id: str) -> None:
         await handle_robot_websocket(websocket, robot_id, mgr)
+
+    @app.websocket("/ws/v3/brain/{robot_id}")
+    async def brain_websocket(websocket: WebSocket, robot_id: str) -> None:
+        await handle_brain_websocket(websocket, robot_id, mgr)
 
     return app

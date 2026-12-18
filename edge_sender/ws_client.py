@@ -12,6 +12,7 @@ import asyncio
 from collections import OrderedDict, deque
 import io
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,12 +83,14 @@ class EdgeVisionWsClient:
         robot_id: str,
         *,
         jpeg_quality: int = 80,
+        auth_token: str | None = None,
         on_gaze: Callable[[dict[str, Any]], Any] | None = None,
         on_feedback: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.base_ws_url = base_ws_url.rstrip("/")
         self.robot_id = robot_id
         self.jpeg_quality = jpeg_quality
+        self.auth_token = auth_token
         self._on_gaze = on_gaze
         self._on_feedback = on_feedback
         self._ws: Any = None
@@ -117,6 +120,8 @@ class EdgeVisionWsClient:
         kwargs: dict[str, Any] = {"max_size": 16 * 1024 * 1024}
         if _is_loopback_ws(self.endpoint_url):
             kwargs["proxy"] = None
+        if self.auth_token:
+            kwargs["additional_headers"] = {"Authorization": f"Bearer {self.auth_token}"}
         self._ws = await websockets.connect(self.endpoint_url, **kwargs)
         self._send_lock = asyncio.Lock()
         self._ping_event = asyncio.Event()
@@ -249,9 +254,11 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     left_bgr, right_bgr = _make_demo_stereo_pair(bgr)
     interval_s = (1.0 / float(args.fps)) if args.fps > 0 else 0.0
 
+    token = args.token or os.environ.get("VISION_V3_API_TOKEN", "").strip() or None
+
     async def drive_one(idx: int) -> EdgeStreamStats:
         rid = f"{args.robot_prefix}_{idx:02d}"
-        async with EdgeVisionWsClient(args.url, rid, jpeg_quality=args.jpeg_quality) as client:
+        async with EdgeVisionWsClient(args.url, rid, jpeg_quality=args.jpeg_quality, auth_token=token) as client:
             await client.ping()
             base_ts = int(time.time() * 1000) + idx * 17
             for f in range(args.frames):
@@ -332,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--asr-text", default="你看看我手里这个杯子是什么颜色的？")
     p.add_argument("--asr-frame", type=int, default=8)
     p.add_argument("--drain-s", type=float, default=6.0)
+    p.add_argument("--token", default="", help="Optional Bearer auth token (or env VISION_V3_API_TOKEN)")
     ns = p.parse_args(argv)
     asyncio.run(_run_cli(ns))
     return 0

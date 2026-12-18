@@ -4,7 +4,8 @@
     "port": 8780,
     "max_concurrent_robots": 32,
     "session_idle_timeout_s": 300.0,
-    "clock_log_path": "runtime_state/clock_metrics.jsonl"
+    "clock_log_path": "runtime_state/clock_metrics.jsonl",
+    "auth_token_env": "VISION_V3_API_TOKEN"
   },
   "gpu_pool": {
     "det_pose": {

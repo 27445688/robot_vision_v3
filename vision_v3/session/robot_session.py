@@ -79,6 +79,8 @@ class RobotSession:
         self.clock_recorder = clock_recorder
         self.compat_adapter = compat_adapter
         self._on_async_feedback = on_async_feedback
+        self._feedback_listeners: list[Callable[[WorldSnapshot | None, VisionFeedback, str], Any]] = []
+        self._gaze_listeners: list[Callable[[WorldSnapshot, AttentionDecision, str], Any]] = []
 
         self.frame_ring: FrameRing[WorldSnapshot] = FrameRing(maxlen=32)
         self.lip_tracker = LipActivityTracker()
@@ -130,6 +132,62 @@ class RobotSession:
         """Clear callback only if it is still the active handler (safe across WS reconnects)."""
         if self._on_async_feedback is handler:
             self._on_async_feedback = None
+
+    def add_feedback_listener(
+        self, listener: Callable[[WorldSnapshot | None, VisionFeedback, str], Any]
+    ) -> None:
+        """Subscribe a fan-out listener (e.g. Brain WS) for all VisionFeedback events."""
+        if listener not in self._feedback_listeners:
+            self._feedback_listeners.append(listener)
+
+    def remove_feedback_listener(
+        self, listener: Callable[[WorldSnapshot | None, VisionFeedback, str], Any]
+    ) -> None:
+        try:
+            self._feedback_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    def add_gaze_listener(
+        self, listener: Callable[[WorldSnapshot, AttentionDecision, str], Any]
+    ) -> None:
+        """Subscribe a fan-out listener (e.g. Brain/Robot WS) for GazeTargetCommand updates."""
+        if listener not in self._gaze_listeners:
+            self._gaze_listeners.append(listener)
+
+    def remove_gaze_listener(
+        self, listener: Callable[[WorldSnapshot, AttentionDecision, str], Any]
+    ) -> None:
+        try:
+            self._gaze_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    async def _broadcast_feedback(
+        self, snapshot: WorldSnapshot | None, fb: VisionFeedback, source: str
+    ) -> None:
+        for listener in list(self._feedback_listeners):
+            try:
+                maybe_coro = listener(snapshot, fb, source)
+                if asyncio.iscoroutine(maybe_coro):
+                    await maybe_coro
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+
+    async def _broadcast_gaze(
+        self, snapshot: WorldSnapshot, attention: AttentionDecision, source: str
+    ) -> None:
+        for listener in list(self._gaze_listeners):
+            try:
+                maybe_coro = listener(snapshot, attention, source)
+                if asyncio.iscoroutine(maybe_coro):
+                    await maybe_coro
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
 
     def _should_run_face_reid(
         self,
@@ -396,6 +454,7 @@ class RobotSession:
             self.frame_ring.push(snapshot)
             attention = self.attention.step(snapshot, calibration=cal)
             self._last_attention = attention
+        await self._broadcast_gaze(snapshot, attention, "frame")
 
         # 3. Event-driven slow semantic VLM (only runs on scene_change / heartbeat)
         feedback: VisionFeedback | None = None
@@ -436,6 +495,7 @@ class RobotSession:
                                     delivered = False
                             if not delivered:
                                 self._pending_async_feedback = (snapshot, fb)
+                            await self._broadcast_feedback(snapshot, fb, "async_frame")
                         except asyncio.CancelledError:
                             raise
                         except Exception:
@@ -451,6 +511,7 @@ class RobotSession:
                         calibration=cal,
                     )
                     self._last_feedback = feedback
+                await self._broadcast_feedback(snapshot, feedback, trig.trigger)
         else:
             span.record("semantic_ms", 0.0)
 
@@ -535,6 +596,7 @@ class RobotSession:
             )
             self._last_feedback = feedback
         self.clock_recorder.commit(span)
+        await self._broadcast_feedback(snapshot, feedback, "asr")
         return feedback
 
     async def handle_directive(self, directive: VisionDirective) -> dict[str, Any]:
@@ -547,6 +609,8 @@ class RobotSession:
             attention = self.attention.step(snapshot, calibration=cal)
             self._last_attention = attention
             result["gaze_target"] = attention.command.model_dump()
+            if directive.action in ("look_at", "release_gaze", "cancel_directive"):
+                await self._broadcast_gaze(snapshot, attention, "directive")
             trig = self.trigger_policy.evaluate_directive(directive, now_ms=directive.ts_ms)
             if trig.should_run:
                 fb = await self.semantic_service.analyze(
@@ -558,6 +622,7 @@ class RobotSession:
                 )
                 self._last_feedback = fb
                 result["feedback"] = fb.model_dump()
+                await self._broadcast_feedback(snapshot, fb, "directive")
         return result
 
     def cancel_background_tasks(self) -> None:
