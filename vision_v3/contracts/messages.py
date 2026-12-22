@@ -24,12 +24,15 @@ class StereoFrameMeta(WireModel):
     robot_id: str = Field(..., min_length=1)
     frame_id: int = Field(..., ge=0)
     device_ts_ms: int = Field(..., ge=0)
-    layout: Literal["sxs", "mono"] = "sxs"
+    layout: Literal["mono", "sxs"] = "mono"
     width: int = Field(..., gt=0)
     height: int = Field(..., gt=0)
     neck_yaw_deg: float = 0.0
     neck_pitch_deg: float = 0.0
     head_moving: bool = False
+
+
+FrameMeta = StereoFrameMeta
 
 
 class EmbeddedTelemetry(WireModel):
@@ -110,6 +113,7 @@ class PersonSummary3D(WireModel):
     name: str | None = None
     identity_state: Literal["identified", "pending", "unknown", "no_face"] = "unknown"
     distance_m: float | None = None
+    depth_source: Literal["stereo", "mono_prior", "none"] = "none"
     azimuth_deg: float | None = None
     elevation_deg: float | None = None
     facing_robot: bool = False

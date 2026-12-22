@@ -54,9 +54,9 @@ class OpenCvUvcSource:
         *,
         camera_index: int | str = 0,
         right_camera_index: int | str | None = None,
-        layout: CameraLayout = "sxs",
+        layout: CameraLayout = "mono",
         width: int = 1280,
-        height: int = 480,
+        height: int = 720,
         fps: float = 15.0,
         fourcc: str = "MJPG",
         swap_eyes: bool = False,
@@ -302,9 +302,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--robot", default="robot_a")
     p.add_argument("--camera-index", default="0", help="Primary UVC index (0, 1, ...) or video device path")
     p.add_argument("--right-camera-index", default="", help="Right UVC index when --layout dual")
-    p.add_argument("--layout", choices=("sxs", "dual", "mono"), default="sxs")
-    p.add_argument("--width", type=int, default=1280, help="Total frame width (e.g. 1280 for 2x640 SxS)")
-    p.add_argument("--height", type=int, default=480)
+    p.add_argument("--layout", choices=("mono", "sxs", "dual"), default="mono")
+    p.add_argument("--width", type=int, default=1280, help="Target frame width (default 1280 for 1280x720 RGB)")
+    p.add_argument("--height", type=int, default=720, help="Target frame height (default 720 for 1280x720 RGB)")
     p.add_argument("--fps", type=float, default=15.0)
     p.add_argument("--fourcc", default="MJPG")
     p.add_argument("--swap-eyes", action="store_true")

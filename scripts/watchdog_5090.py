@@ -572,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_default = Path(__file__).resolve().parent.parent
     p = argparse.ArgumentParser(description="RTX 5090 Watchdog Supervisor (Qwen4 8888 + Vision V3 8780)")
     p.add_argument("--repo-dir", type=Path, default=repo_default)
-    p.add_argument("--server-config", default="config/server.5090_full_gpu.json")
+    p.add_argument("--server-config", default="config/server.5090_mono_rgb.json")
     p.add_argument("--calibration", default="config/calibration.json")
     p.add_argument("--robots", default="config/robots.example.json")
     p.add_argument("--qwen4-mode", choices=("mode_a", "mode_b"), default="mode_a")
@@ -624,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        sup._log(f"received signal {signum}; stopping...")
+        # Keep signal handler strictly lock-free (avoid acquiring RotatingLogWriter._lock inside signal frame)
         sup.request_stop()
 
     signal.signal(signal.SIGINT, _on_signal)

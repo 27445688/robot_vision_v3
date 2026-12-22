@@ -42,6 +42,7 @@ def summarize_person(person: Person3D, *, is_gaze_target: bool) -> PersonSummary
         name=person.name if person.identity_state == "identified" else None,
         identity_state=person.identity_state,  # type: ignore[arg-type]
         distance_m=None if person.distance_m is None else round(person.distance_m, 3),
+        depth_source=person.depth_source,  # type: ignore[arg-type]
         azimuth_deg=person.body_azimuth_deg,
         elevation_deg=person.body_elevation_deg,
         facing_robot=person.facing_robot,
@@ -112,7 +113,11 @@ class UnifiedSemanticService:
             desc_parts = []
             for m in marks:
                 p = snapshot.find_person(m.person_id)
-                dist = f"{m.distance_m:.2f}米" if m.distance_m is not None else "未知距离"
+                if m.distance_m is not None:
+                    prefix = "约" if (p and p.depth_source == "mono_prior") else ""
+                    dist = f"{prefix}{m.distance_m:.2f}米"
+                else:
+                    dist = "未知距离"
                 facing = "正看机器人" if (p and p.facing_robot) else "未正看"
                 waving = "，正在挥手打招呼" if (p and p.is_waving) else ""
                 cue = f"，面部线索:{p.facial_cue.cue_hint}" if (p and p.facial_cue and p.facial_cue.cue_hint) else ""

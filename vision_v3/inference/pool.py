@@ -75,7 +75,9 @@ class SharedGpuInferencePool:
         self.config = config or GpuPoolConfig()
         self.det_pose_backend = det_pose_backend or _build_det_pose_backend(self.config)
         self.face_reid_backend = face_reid_backend or _build_face_reid_backend(self.config)
-        self.stereo_backend = stereo_backend or _build_stereo_backend(self.config)
+        self.stereo_backend = (
+            stereo_backend if stereo_backend is not None else _build_stereo_backend(self.config)
+        )
 
         self.det_pose_batcher = DynamicMicroBatcher(
             "det_pose",
@@ -91,12 +93,16 @@ class SharedGpuInferencePool:
             max_wait_ms=self.config.face_reid.max_wait_ms,
             max_queue_size=self.config.face_reid.max_queue_size,
         )
-        self.stereo_batcher = DynamicMicroBatcher(
-            "stereo_depth",
-            self.stereo_backend.infer_batch,
-            buckets=self.config.stereo_depth.batch_buckets,
-            max_wait_ms=self.config.stereo_depth.max_wait_ms,
-            max_queue_size=self.config.stereo_depth.max_queue_size,
+        self.stereo_batcher: DynamicMicroBatcher[StereoDepthInput, StereoDepthRawOutput] | None = (
+            DynamicMicroBatcher(
+                "stereo_depth",
+                self.stereo_backend.infer_batch,
+                buckets=self.config.stereo_depth.batch_buckets,
+                max_wait_ms=self.config.stereo_depth.max_wait_ms,
+                max_queue_size=self.config.stereo_depth.max_queue_size,
+            )
+            if self.stereo_backend is not None
+            else None
         )
 
     async def infer_frame(
@@ -110,7 +116,12 @@ class SharedGpuInferencePool:
         """Run DetPose and StereoDepth in parallel threads, then FaceReID for detected people."""
         det_task = asyncio.create_task(self.det_pose_batcher.submit(frame.left_bgr))
         stereo_task: asyncio.Task[BatchResult[StereoDepthRawOutput]] | None = None
-        if run_stereo and frame.is_stereo and frame.right_bgr is not None:
+        if (
+            self.stereo_batcher is not None
+            and run_stereo
+            and frame.is_stereo
+            and frame.right_bgr is not None
+        ):
             stereo_task = asyncio.create_task(
                 self.stereo_batcher.submit(
                     StereoDepthInput(
@@ -133,8 +144,10 @@ class SharedGpuInferencePool:
         return FastPassOutput(det_pose=det_res, face_reid=face_res, stereo_depth=stereo_res)
 
     def warmup(self) -> None:
-        """Eagerly load GPU backends at gateway startup to eliminate first-frame cold start."""
+        """Eagerly load active GPU backends at gateway startup to eliminate first-frame cold start."""
         for backend in (self.det_pose_backend, self.face_reid_backend, self.stereo_backend):
+            if backend is None:
+                continue
             loader = getattr(backend, "load", None)
             if callable(loader):
                 loader()
@@ -143,14 +156,21 @@ class SharedGpuInferencePool:
         return {
             "det_pose": self.det_pose_batcher.stats(),
             "face_reid": self.face_reid_batcher.stats(),
-            "stereo_depth": self.stereo_batcher.stats(),
+            "stereo_depth": (
+                self.stereo_batcher.stats()
+                if self.stereo_batcher is not None
+                else {"name": "stereo_depth", "enabled": False, "backend": "disabled", "total_items": 0}
+            ),
         }
 
     def close(self) -> None:
         self.det_pose_batcher.close()
         self.face_reid_batcher.close()
-        self.stereo_batcher.close()
+        if self.stereo_batcher is not None:
+            self.stereo_batcher.close()
         for backend in (self.det_pose_backend, self.face_reid_backend, self.stereo_backend):
+            if backend is None:
+                continue
             closer = getattr(backend, "close", None)
             if callable(closer):
                 closer()
@@ -178,7 +198,9 @@ def _build_face_reid_backend(cfg: GpuPoolConfig) -> FaceReIDBatchBackend:
     )
 
 
-def _build_stereo_backend(cfg: GpuPoolConfig) -> StereoDepthBatchBackend:
+def _build_stereo_backend(cfg: GpuPoolConfig) -> StereoDepthBatchBackend | None:
+    if cfg.stereo_depth.backend == "disabled":
+        return None
     if cfg.stereo_depth.backend == "fake":
         return FakeStereoDepthBackend()
     if cfg.stereo_depth.backend == "sgbm":

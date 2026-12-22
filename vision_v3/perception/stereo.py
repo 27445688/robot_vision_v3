@@ -25,6 +25,27 @@ def split_sxs_stereo(sxs_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return sxs_bgr[:, :half], sxs_bgr[:, half:]
 
 
+def scaled_intrinsics(
+    profile: StereoCameraProfile,
+    *,
+    frame_width: int | None = None,
+    frame_height: int | None = None,
+) -> tuple[float, float, float, float]:
+    """Scale camera intrinsics ``(fx, fy, cx, cy)`` cleanly to any resolution/orientation.
+
+    Principal point ``(cx, cy)`` scales per axis; focal length scales isotropically by the
+    long-edge ratio so square pixels are preserved across 480p/720p/1080p/4K and portrait frames.
+    """
+    if frame_width is None and frame_height is None:
+        return profile.fx, profile.fy, profile.cx, profile.cy
+    fw = float(frame_width if frame_width is not None else profile.eye_width)
+    fh = float(frame_height if frame_height is not None else profile.eye_height)
+    sx = fw / float(profile.eye_width)
+    sy = fh / float(profile.eye_height)
+    scale_f = max(fw, fh) / float(max(profile.eye_width, profile.eye_height))
+    return profile.fx * scale_f, profile.fy * scale_f, profile.cx * sx, profile.cy * sy
+
+
 def pixel_depth_to_vec3(
     u: float,
     v: float,
@@ -34,15 +55,10 @@ def pixel_depth_to_vec3(
     frame_width: int | None = None,
     frame_height: int | None = None,
 ) -> Vec3 | None:
-    """Back-project left-eye pixel (u, v) + metric depth z_m into camera 3D meters."""
+    """Back-project pixel (u, v) + metric depth z_m into camera 3D meters."""
     if not (math.isfinite(z_m) and z_m > 0.05):
         return None
-    sx = (frame_width / profile.eye_width) if frame_width else 1.0
-    sy = (frame_height / profile.eye_height) if frame_height else 1.0
-    fx = profile.fx * sx
-    fy = profile.fy * sy
-    cx = profile.cx * sx
-    cy = profile.cy * sy
+    fx, fy, cx, cy = scaled_intrinsics(profile, frame_width=frame_width, frame_height=frame_height)
     x = (u - cx) * z_m / fx
     y = (v - cy) * z_m / fy
     return Vec3(x=float(x), y=float(y), z=float(z_m))
@@ -61,8 +77,7 @@ def triangulate_disparity(
     disparity = float(u_left - u_right)
     if not math.isfinite(disparity) or disparity <= 0.5:
         return None
-    sx = (frame_width / profile.eye_width) if frame_width else 1.0
-    fx = profile.fx * sx
+    fx, _fy, _cx, _cy = scaled_intrinsics(profile, frame_width=frame_width, frame_height=frame_height)
     z_m = (fx * profile.baseline_m) / disparity
     return pixel_depth_to_vec3(
         u_left,

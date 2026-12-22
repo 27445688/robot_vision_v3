@@ -4,13 +4,13 @@
       "tenant_id": "default",
       "mic_mount": "base",
       "stereo": {
-        "fx": 620.0,
-        "fy": 620.0,
-        "cx": 320.0,
-        "cy": 240.0,
+        "fx": 960.0,
+        "fy": 960.0,
+        "cx": 640.0,
+        "cy": 360.0,
         "baseline_m": 0.065,
-        "eye_width": 640,
-        "eye_height": 480,
+        "eye_width": 1280,
+        "eye_height": 720,
         "camera_yaw_offset_deg": 0.0,
         "camera_pitch_offset_deg": 0.0
       }
@@ -19,13 +19,13 @@
       "tenant_id": "default",
       "mic_mount": "head",
       "stereo": {
-        "fx": 620.0,
-        "fy": 620.0,
-        "cx": 320.0,
-        "cy": 240.0,
+        "fx": 960.0,
+        "fy": 960.0,
+        "cx": 640.0,
+        "cy": 360.0,
         "baseline_m": 0.065,
-        "eye_width": 640,
-        "eye_height": 480,
+        "eye_width": 1280,
+        "eye_height": 720,
         "camera_yaw_offset_deg": 0.0,
         "camera_pitch_offset_deg": 0.0
       }

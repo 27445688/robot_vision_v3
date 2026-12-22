@@ -60,7 +60,7 @@ class FaceReIDPoolConfig(StrictModel):
 
 
 class StereoDepthPoolConfig(StrictModel):
-    backend: Literal["fake", "tensorrt", "onnx", "sgbm"] = "fake"
+    backend: Literal["disabled", "fake", "tensorrt", "onnx", "sgbm"] = "fake"
     model: str = "models/fast_foundation_stereo_480x256_fp16.engine"
     target_hz: float = Field(default=8.0, gt=0.0, le=60.0)
     input_width: int = Field(default=480, ge=64)
@@ -204,8 +204,21 @@ class SemanticTriggerThresholds(StrictModel):
     )
 
 
+class MonocularThresholds(StrictModel):
+    """Host-side hot-reloadable thresholds for single-stream RGB monocular perception."""
+
+    enabled: bool = True
+    eye_outer_span_m: float = Field(default=0.095, gt=0.04, le=0.20)
+    face_height_m: float = Field(default=0.135, gt=0.05, le=0.30)
+    shoulder_width_m: float = Field(default=0.38, gt=0.15, le=0.70)
+    distance_ema_alpha: float = Field(default=0.35, gt=0.05, le=1.0)
+    hand_object_contact_ratio: float = Field(default=0.24, gt=0.02, le=1.5)
+    max_held_object_body_area_ratio: float = Field(default=0.45, gt=0.05, le=1.5)
+
+
 class HostCalibrationConfig(StrictModel):
     stereo: StereoThresholds = Field(default_factory=StereoThresholds)
+    mono: MonocularThresholds = Field(default_factory=MonocularThresholds)
     wholebody: WholeBodyThresholds = Field(default_factory=WholeBodyThresholds)
     identity: IdentityThresholds = Field(default_factory=IdentityThresholds)
     attention: AttentionThresholds = Field(default_factory=AttentionThresholds)
@@ -213,15 +226,20 @@ class HostCalibrationConfig(StrictModel):
 
 
 class StereoCameraProfile(StrictModel):
-    fx: float = Field(default=620.0, gt=1.0)
-    fy: float = Field(default=620.0, gt=1.0)
-    cx: float = Field(default=320.0, gt=0.0)
-    cy: float = Field(default=240.0, gt=0.0)
+    """Camera intrinsics profile (defaults to 1280x720 RGB; auto-scales to any resolution)."""
+
+    fx: float = Field(default=960.0, gt=1.0)
+    fy: float = Field(default=960.0, gt=1.0)
+    cx: float = Field(default=640.0, gt=0.0)
+    cy: float = Field(default=360.0, gt=0.0)
     baseline_m: float = Field(default=0.065, gt=0.005, le=0.5)
-    eye_width: int = Field(default=640, ge=64)
-    eye_height: int = Field(default=480, ge=64)
+    eye_width: int = Field(default=1280, ge=64)
+    eye_height: int = Field(default=720, ge=64)
     camera_yaw_offset_deg: float = 0.0
     camera_pitch_offset_deg: float = 0.0
+
+
+CameraProfile = StereoCameraProfile
 
 
 class RobotProfile(StrictModel):

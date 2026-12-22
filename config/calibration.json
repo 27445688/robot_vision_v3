@@ -6,6 +6,15 @@
     "liveness_min_depth_std_m": 0.015,
     "hand_object_contact_m": 0.18
   },
+  "mono": {
+    "enabled": true,
+    "eye_outer_span_m": 0.095,
+    "face_height_m": 0.135,
+    "shoulder_width_m": 0.38,
+    "distance_ema_alpha": 0.35,
+    "hand_object_contact_ratio": 0.24,
+    "max_held_object_body_area_ratio": 0.45
+  },
   "wholebody": {
     "facing_max_yaw_deg": 28.0,
     "facing_max_pitch_deg": 24.0,

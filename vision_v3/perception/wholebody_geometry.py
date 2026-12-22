@@ -15,7 +15,7 @@ from collections import deque
 
 import numpy as np
 
-from vision_v3.config import StereoCameraProfile, WholeBodyThresholds
+from vision_v3.config import MonocularThresholds, StereoCameraProfile, WholeBodyThresholds
 from vision_v3.core.types import (
     Box,
     Detection3D,
@@ -27,6 +27,7 @@ from vision_v3.core.types import (
     Vec3,
     WaveActivity,
 )
+from vision_v3.perception.monocular import associate_held_objects_mono
 from vision_v3.perception.stereo import pixel_depth_to_vec3, sample_depth_median
 
 # Canonical 3D face landmarks (mm) matching 68-point subset:
@@ -440,12 +441,19 @@ def associate_held_objects_3d(
     contact_threshold_m: float = 0.18,
     min_m: float = 0.25,
     max_m: float = 3.5,
+    mono_thresholds: MonocularThresholds | None = None,
 ) -> None:
-    """Attach objects to people ONLY when 3D wrist-to-object metric distance <= contact_threshold_m.
+    """Attach objects via 3D stereo wrist-object distance when depth exists, else mono hand proximity.
 
-    Eliminates 2D perspective illusions (e.g., background cup visually overlapping a hand).
+    In stereo mode, eliminates 2D perspective illusions (e.g., background cup overlapping a hand).
+    In single-stream RGB mono mode (``depth_map_m is None``), falls back cleanly to RTMW 21-point
+    hand proximity with furniture & area-ratio filtering.
     """
     if not people or not objects:
+        return
+
+    if depth_map_m is None and all(obj.position_3d is None for obj in objects):
+        associate_held_objects_mono(people, objects, thresholds=mono_thresholds)
         return
 
     # First ensure objects have 3D positions when stereo depth is available

@@ -254,6 +254,7 @@ class Person3D:
     keypoints: Keypoints133 | None = None
     reid_embedding: np.ndarray | None = None
     position_3d: Vec3 | None = None
+    depth_source: str = "none"  # stereo | mono_prior | none
     body_azimuth_deg: float | None = None
     body_elevation_deg: float | None = None
     head_pose: HeadPose | None = None

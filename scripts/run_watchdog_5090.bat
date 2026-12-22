@@ -22,7 +22,7 @@ if exist "runtime_state\env.5090.bat" (
 set "PYTHON_EXE=%REPO_DIR%\.venv\Scripts\python.exe"
 if not exist "%PYTHON_EXE%" set "PYTHON_EXE=python"
 
-if "%SERVER_CONFIG%"=="" set "SERVER_CONFIG=config\server.5090_full_gpu.json"
+if "%SERVER_CONFIG%"=="" set "SERVER_CONFIG=config\server.5090_mono_rgb.json"
 if "%CALIBRATION_CONFIG%"=="" set "CALIBRATION_CONFIG=config\calibration.json"
 if "%ROBOTS_CONFIG%"=="" set "ROBOTS_CONFIG=config\robots.example.json"
 if "%QWEN4_MODE%"=="" set "QWEN4_MODE=mode_a"

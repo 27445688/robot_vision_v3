@@ -34,6 +34,7 @@ class _TrackMemory:
     person_id: str
     last_box: Box
     last_seen_ms: int
+    velocity_xy_per_s: tuple[float, float] = (0.0, 0.0)
     name: str | None = None
     identity_confidence: float | None = None
     name_confirmed_ms: int = 0
@@ -42,6 +43,21 @@ class _TrackMemory:
     last_liveness_ok: bool = True
     last_liveness_depth_std_m: float | None = None
     vote_history: deque[str | None] = field(default_factory=lambda: deque(maxlen=12))
+
+    def predicted_box(self, now_ms: int) -> Box:
+        dt_ms = now_ms - self.last_seen_ms
+        if dt_ms <= 0 or dt_ms > 500:
+            return self.last_box
+        dt_s = dt_ms / 1000.0
+        vx, vy = self.velocity_xy_per_s
+        dx = max(-self.last_box.width * 0.6, min(self.last_box.width * 0.6, vx * dt_s))
+        dy = max(-self.last_box.height * 0.6, min(self.last_box.height * 0.6, vy * dt_s))
+        return Box(
+            self.last_box.x1 + dx,
+            self.last_box.y1 + dy,
+            self.last_box.x2 + dx,
+            self.last_box.y2 + dy,
+        )
 
 
 def _face_box_from_keypoints(person: Person3D) -> Box | None:
@@ -75,7 +91,7 @@ class PersonFaceReIDFusion:
         self._next_local_id = 1
 
     def _assign_body_ids(self, people: list[Person3D], now_ms: int) -> None:
-        """Assign unique per-frame person IDs via explicit tracker IDs or 1-to-1 greedy IoU."""
+        """Assign unique per-frame person IDs via explicit tracker IDs or 2-stage velocity-predicted IoU."""
         used_pids: set[str] = set()
         unassigned: list[int] = []
         for idx, person in enumerate(people):
@@ -89,6 +105,7 @@ class PersonFaceReIDFusion:
                 unassigned.append(idx)
 
         if unassigned:
+            # Stage 1: 1-to-1 greedy IoU against velocity-predicted track boxes
             pairs: list[tuple[float, int, str]] = []
             for idx in unassigned:
                 box = people[idx].body_box
@@ -97,8 +114,9 @@ class PersonFaceReIDFusion:
                 for pid, mem in self._tracks.items():
                     if pid in used_pids or (now_ms - mem.last_seen_ms) > 2000:
                         continue
-                    iou = box.iou(mem.last_box)
-                    if iou > 0.35:
+                    pred = mem.predicted_box(now_ms)
+                    iou = max(box.iou(pred), box.iou(mem.last_box))
+                    if iou > 0.30:
                         pairs.append((iou, idx, pid))
             pairs.sort(key=lambda item: item[0], reverse=True)
             matched_idxs: set[int] = set()
@@ -108,6 +126,37 @@ class PersonFaceReIDFusion:
                 people[idx].person_id = pid
                 matched_idxs.add(idx)
                 used_pids.add(pid)
+
+            # Stage 2: short-gap center-distance + size-consistency recovery (handles fast desktop motion)
+            rem_unassigned = [idx for idx in unassigned if idx not in matched_idxs]
+            if rem_unassigned:
+                dist_pairs: list[tuple[float, int, str]] = []
+                for idx in rem_unassigned:
+                    box = people[idx].body_box
+                    if box is None or not box.is_valid():
+                        continue
+                    bcx, bcy = box.center
+                    for pid, mem in self._tracks.items():
+                        if pid in used_pids or (now_ms - mem.last_seen_ms) > 1000:
+                            continue
+                        pred = mem.predicted_box(now_ms)
+                        if not pred.is_valid():
+                            continue
+                        area_ratio = box.area / max(pred.area, 1.0)
+                        if not (0.50 <= area_ratio <= 2.0):
+                            continue
+                        pcx, pcy = pred.center
+                        diag = max(32.0, float(np.hypot(pred.width, pred.height)))
+                        norm_dist = float(np.hypot(bcx - pcx, bcy - pcy)) / diag
+                        if norm_dist <= 0.55:
+                            dist_pairs.append((norm_dist, idx, pid))
+                dist_pairs.sort(key=lambda item: item[0])
+                for _nd, idx, pid in dist_pairs:
+                    if idx in matched_idxs or pid in used_pids:
+                        continue
+                    people[idx].person_id = pid
+                    matched_idxs.add(idx)
+                    used_pids.add(pid)
 
             for idx in unassigned:
                 if idx in matched_idxs:
@@ -162,6 +211,17 @@ class PersonFaceReIDFusion:
                 self._tracks[person.person_id] = mem
             else:
                 if person.body_box is not None:
+                    dt_ms = now_ms - mem.last_seen_ms
+                    if 10 <= dt_ms <= 600:
+                        old_cx, old_cy = mem.last_box.center
+                        new_cx, new_cy = person.body_box.center
+                        dt_s = dt_ms / 1000.0
+                        inst_vx = (new_cx - old_cx) / dt_s
+                        inst_vy = (new_cy - old_cy) / dt_s
+                        ovx, ovy = mem.velocity_xy_per_s
+                        mem.velocity_xy_per_s = (0.6 * ovx + 0.4 * inst_vx, 0.6 * ovy + 0.4 * inst_vy)
+                    elif dt_ms > 600:
+                        mem.velocity_xy_per_s = (0.0, 0.0)
                     mem.last_box = person.body_box
                 mem.last_seen_ms = now_ms
             if person.reid_embedding is not None:

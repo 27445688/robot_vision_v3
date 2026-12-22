@@ -26,29 +26,16 @@ pushd "%REPO_DIR%"
 set "PYTHON_EXE=%REPO_DIR%\.venv\Scripts\python.exe"
 if not exist "%PYTHON_EXE%" set "PYTHON_EXE=python"
 
-if "%SERVER_CONFIG%"=="" set "SERVER_CONFIG=config\server.5090_full_gpu.json"
+if "%SERVER_CONFIG%"=="" set "SERVER_CONFIG=config\server.5090_mono_rgb.json"
 if "%CALIBRATION_CONFIG%"=="" set "CALIBRATION_CONFIG=config\calibration.json"
 if "%ROBOTS_CONFIG%"=="" set "ROBOTS_CONFIG=config\robots.example.json"
 
 set "LAUNCH_QWEN4=0"
 if /I "%~1"=="--with-qwen4" set "LAUNCH_QWEN4=1"
 
-REM 1. Verify all 6 project-local FP16 TensorRT engines exist
-set "MISSING_ENG=0"
-for %%E in (
-    rf_detr_small_fp16.engine
-    rtmw_l_133_fp16.engine
-    scrfd_10g_fp16.engine
-    arcface_w600k_r50_fp16.engine
-    osnet_ain_x1_0_fp16.engine
-    fast_foundation_stereo_480x256_fp16.engine
-) do (
-    if not exist "models\%%E" (
-        echo [MISS] Missing TensorRT engine: models\%%E
-        set "MISSING_ENG=1"
-    )
-)
-if "!MISSING_ENG!"=="1" (
+REM 1. Verify required TensorRT engines referenced by SERVER_CONFIG exist
+"%PYTHON_EXE%" -c "import json, pathlib, sys; cfg=json.load(open(sys.argv[1], encoding='utf-8')); gp=cfg.get('gpu_pool',{}); req=[]; [req.extend([gp['det_pose']['detector_model'], gp['det_pose']['pose_model']]) if gp.get('det_pose',{}).get('backend')=='tensorrt' else None]; [req.extend([gp['face_reid']['face_detector_model'], gp['face_reid']['face_recog_model'], gp['face_reid']['reid_model']]) if gp.get('face_reid',{}).get('backend')=='tensorrt' else None]; [req.append(gp['stereo_depth']['model']) if gp.get('stereo_depth',{}).get('backend')=='tensorrt' else None]; miss=[m for m in req if not pathlib.Path(m).exists()]; [print('[MISS] Missing TensorRT engine:', m) for m in miss]; sys.exit(1 if miss else 0)" "%SERVER_CONFIG%"
+if errorlevel 1 (
     echo [ERROR] Build missing engines first: %PYTHON_EXE% scripts\build_trt_engines.py
     popd
     exit /b 1

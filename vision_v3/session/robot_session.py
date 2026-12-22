@@ -26,6 +26,7 @@ from vision_v3.gallery.manager import MultiTenantGalleryManager
 from vision_v3.inference.backends import DetPoseRawOutput, StereoDepthInput
 from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.perception.fusion import PersonFaceReIDFusion
+from vision_v3.perception.monocular import MonoDistanceSmoother, estimate_person_distance_mono
 from vision_v3.perception.stereo import (
     camera_to_robot_angles,
     check_face_liveness,
@@ -86,6 +87,7 @@ class RobotSession:
         self.lip_tracker = LipActivityTracker()
         self.wave_tracker = WaveActivityTracker()
         self.facial_cue_tracker = FacialCueTracker()
+        self.mono_distance_smoother = MonoDistanceSmoother()
         self.fusion = PersonFaceReIDFusion()
         self.attention = MultiPersonAttentionEngine(robot_id, profile)
         self.trigger_policy = SemanticTriggerPolicy()
@@ -255,10 +257,11 @@ class RobotSession:
         span = PipelineSpan(robot_id=self.robot_id, frame_id=frame.frame_id, trigger="frame")
         span.record("capture_age_ms", max(0.0, float(frame.received_ts_ms - frame.device_ts_ms)))
 
-        # Decide whether to run stereo depth on this frame (throttled to stereo_depth.target_hz)
+        # Decide whether to run stereo depth on this frame (skipped cleanly when stereo backend is disabled)
         stereo_interval_ms = 1000.0 / max(1.0, self.gpu_pool.config.stereo_depth.target_hz)
         stereo_due = (
-            frame.is_stereo
+            self.gpu_pool.stereo_batcher is not None
+            and frame.is_stereo
             and frame.right_bgr is not None
             and (
                 self._last_depth_map is None
@@ -271,7 +274,8 @@ class RobotSession:
         run_stereo_sync = stereo_due and (
             self._last_depth_map is None or not self.gpu_pool.config.stereo_depth.async_stereo
         )
-        if stereo_due and not run_stereo_sync and frame.right_bgr is not None:
+        if stereo_due and not run_stereo_sync and frame.right_bgr is not None and self.gpu_pool.stereo_batcher is not None:
+            stereo_batcher = self.gpu_pool.stereo_batcher
             if self._stereo_inflight is None or self._stereo_inflight.done():
                 left_ref = frame.left_bgr
                 right_ref = frame.right_bgr
@@ -279,7 +283,7 @@ class RobotSession:
 
                 async def _bg_stereo() -> None:
                     try:
-                        res = await self.gpu_pool.stereo_batcher.submit(
+                        res = await stereo_batcher.submit(
                             StereoDepthInput(
                                 left_bgr=left_ref,
                                 right_bgr=right_ref,
@@ -317,7 +321,7 @@ class RobotSession:
             self._last_stereo_ms = frame.device_ts_ms
         depth_map = self._last_depth_map
 
-        # 2. Host-side 3D stereo projection, whole-body geometry, ReID fusion & attention
+        # 2. Host-side 3D stereo / monocular RGB projection, whole-body geometry, ReID fusion & attention
         with span.measure("fusion_attn_ms"):
             w, h = frame.width, frame.height
             people: list[Person3D] = []
@@ -333,42 +337,6 @@ class RobotSession:
                     keypoints=raw_p.keypoints,
                     reid_embedding=reid_emb,
                 )
-                # 3D metric depth & robot-base angles
-                z_m = sample_depth_median(
-                    depth_map,
-                    p.body_box,
-                    frame_width=w,
-                    frame_height=h,
-                    min_m=cal.stereo.near_field_min_m,
-                    max_m=cal.stereo.near_field_max_m,
-                )
-                if z_m is not None:
-                    cx, cy = p.body_box.center
-                    vec = pixel_depth_to_vec3(cx, cy, z_m, self.profile.stereo, frame_width=w, frame_height=h)
-                    if vec is not None:
-                        p.position_3d = vec
-                        az, el = camera_to_robot_angles(
-                            vec,
-                            neck_yaw_deg=frame.neck_yaw_deg,
-                            neck_pitch_deg=frame.neck_pitch_deg,
-                            profile=self.profile.stereo,
-                        )
-                        p.body_azimuth_deg = az
-                        p.body_elevation_deg = el
-                else:
-                    # Mono fallback azimuth from horizontal pixel center
-                    cx, cy = p.body_box.center
-                    mono_vec = pixel_depth_to_vec3(cx, cy, 1.5, self.profile.stereo, frame_width=w, frame_height=h)
-                    if mono_vec is not None:
-                        az, el = camera_to_robot_angles(
-                            mono_vec,
-                            neck_yaw_deg=frame.neck_yaw_deg,
-                            neck_pitch_deg=frame.neck_pitch_deg,
-                            profile=self.profile.stereo,
-                        )
-                        p.body_azimuth_deg = az
-                        p.body_elevation_deg = el
-
                 p.head_pose = estimate_head_pose(
                     p.keypoints,
                     frame_width=w,
@@ -414,10 +382,66 @@ class RobotSession:
                 face_reid_skipped=(fast.face_reid is None),
             )
 
-            # Update per-person temporal lip, waving, and 68-pt facial cues after stable IDs are assigned
+            # Assign metric 3D coordinates (stereo depth if available, else smoothed monocular biometric prior)
             active_ids: set[str] = set()
             for p in people:
                 active_ids.add(p.person_id)
+                anchor_box = p.body_box or (p.face.box if p.face else None)
+                if anchor_box is not None and anchor_box.is_valid():
+                    cx, cy = anchor_box.center
+                    z_m = sample_depth_median(
+                        depth_map,
+                        anchor_box,
+                        frame_width=w,
+                        frame_height=h,
+                        min_m=cal.stereo.near_field_min_m,
+                        max_m=cal.stereo.near_field_max_m,
+                    )
+                    if z_m is not None:
+                        p.depth_source = "stereo"
+                    elif cal.mono.enabled:
+                        raw_mono_z = estimate_person_distance_mono(
+                            p,
+                            self.profile.stereo,
+                            frame_width=w,
+                            frame_height=h,
+                            thresholds=cal.mono,
+                        )
+                        if raw_mono_z is not None:
+                            z_m = self.mono_distance_smoother.update(
+                                p.person_id, raw_mono_z, alpha=cal.mono.distance_ema_alpha
+                            )
+                            p.depth_source = "mono_prior"
+
+                    if z_m is not None:
+                        vec = pixel_depth_to_vec3(
+                            cx, cy, z_m, self.profile.stereo, frame_width=w, frame_height=h
+                        )
+                        if vec is not None:
+                            p.position_3d = vec
+                            az, el = camera_to_robot_angles(
+                                vec,
+                                neck_yaw_deg=frame.neck_yaw_deg,
+                                neck_pitch_deg=frame.neck_pitch_deg,
+                                profile=self.profile.stereo,
+                            )
+                            p.body_azimuth_deg = az
+                            p.body_elevation_deg = el
+                    else:
+                        # Direction-only fallback when neither depth nor biometric landmarks are available
+                        mono_vec = pixel_depth_to_vec3(
+                            cx, cy, 1.5, self.profile.stereo, frame_width=w, frame_height=h
+                        )
+                        if mono_vec is not None:
+                            az, el = camera_to_robot_angles(
+                                mono_vec,
+                                neck_yaw_deg=frame.neck_yaw_deg,
+                                neck_pitch_deg=frame.neck_pitch_deg,
+                                profile=self.profile.stereo,
+                            )
+                            p.body_azimuth_deg = az
+                            p.body_elevation_deg = el
+
                 p.lip_activity = self.lip_tracker.update(p.person_id, p.keypoints, cal.wholebody)
                 p.wave_activity = self.wave_tracker.update(
                     p.person_id, p.keypoints, p.body_box, p.gestures, cal.wholebody
@@ -428,6 +452,7 @@ class RobotSession:
             self.lip_tracker.prune(active_ids)
             self.wave_tracker.prune(active_ids)
             self.facial_cue_tracker.prune(active_ids)
+            self.mono_distance_smoother.prune(active_ids)
 
             objects = [
                 Detection3D(label=o.label, box=o.box.clipped(w, h), confidence=o.confidence, track_id=o.track_id)
@@ -443,6 +468,7 @@ class RobotSession:
                 contact_threshold_m=cal.stereo.hand_object_contact_m,
                 min_m=cal.stereo.near_field_min_m,
                 max_m=cal.stereo.near_field_max_m,
+                mono_thresholds=cal.mono,
             )
 
             snapshot = WorldSnapshot(

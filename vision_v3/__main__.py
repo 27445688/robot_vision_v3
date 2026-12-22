@@ -17,6 +17,14 @@ from vision_v3.contracts.messages import export_json_schemas
 
 
 def main(argv: list[str] | None = None) -> int:
+    import sys
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "replay":
+        from benchmarks.replay_video import main as replay_main
+
+        return replay_main(raw_argv[1:])
+
     parser = argparse.ArgumentParser(prog="robot-vision-v3", description="Robot Vision V3 Cloud Service")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -37,7 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     bench_p.add_argument("--robots", type=int, default=16)
     bench_p.add_argument("--frames", type=int, default=12)
 
-    args = parser.parse_args(argv)
+    replay_p = sub.add_parser(
+        "replay",
+        add_help=False,
+        help="Replay a real RGB video through V3 and emit backtest report + MP4",
+    )
+    replay_p.add_argument("replay_args", nargs=argparse.REMAINDER, help="Arguments forwarded to benchmarks.replay_video")
+
+    args = parser.parse_args(raw_argv)
     if args.command == "check-config":
         srv = load_server_config(args.server)
         cal = load_calibration_config(args.calibration)
@@ -49,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
                     "port": srv.service.port,
                     "max_concurrent_robots": srv.service.max_concurrent_robots,
                     "det_pose_buckets": srv.gpu_pool.det_pose.batch_buckets,
+                    "stereo_backend": srv.gpu_pool.stereo_depth.backend,
                     "robots_configured": sorted(reg.robots.keys()),
                     "attention_doa_cone_deg": cal.attention.doa_cone_deg,
                 },
@@ -73,6 +89,11 @@ def main(argv: list[str] | None = None) -> int:
         report = asyncio.run(run_benchmark(num_robots=args.robots, frames_per_robot=args.frames))
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "replay":
+        from benchmarks.replay_video import main as replay_main
+
+        return replay_main(list(args.replay_args))
 
     if args.command == "serve":
         import uvicorn
