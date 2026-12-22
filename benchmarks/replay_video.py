@@ -46,7 +46,15 @@ from vision_v3.config import (
 )
 from vision_v3.contracts.messages import AsrEvent, EmbeddedTelemetry, VisionFeedback
 from vision_v3.core.types import StereoFrame, WorldSnapshot
+from vision_v3.semantic.service import EMOTION_ZH, emotion_to_zh
 from vision_v3.session.manager import SessionManager
+
+_TRIGGER_ZH: dict[str, str] = {
+    "scene_change": "场景变化",
+    "asr": "语音提问",
+    "directive": "大脑指令",
+    "heartbeat": "定时巡检",
+}
 
 # COCO-17 body skeleton edges for annotated overlay video
 _BODY_EDGES: tuple[tuple[int, int], ...] = (
@@ -285,10 +293,14 @@ def _draw_annotated_frame(
             flags.append("说话")
         if p.is_waving:
             flags.append("挥手")
+        if p.motion_state == "moving_left":
+            flags.append("左移")
+        elif p.motion_state == "moving_right":
+            flags.append("右移")
         if p.held_objects:
             flags.append("持:" + ",".join(p.held_objects[:2]))
         if latest_fb is not None and p.person_id in latest_fb.person_emotions:
-            flags.append(latest_fb.person_emotions[p.person_id])
+            flags.append(emotion_to_zh(latest_fb.person_emotions[p.person_id]))
         tag = f"{who}{dist_s}" + (f" [{' '.join(flags)}]" if flags else "")
         bbox = draw.textbbox((0, 0), tag, font=font_sm)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -297,13 +309,14 @@ def _draw_annotated_frame(
         draw.rectangle([b["x1"], ty, min(w - 1, b["x1"] + tw + 10), ty + th + 6], fill=bg_col)
         draw.text((b["x1"] + 5, ty + 2 - bbox[1]), tag, fill=(255, 255, 255, 255), font=font_sm)
 
-    # Bottom Qwen4 semantic subtitle bar
+    # Bottom Qwen4 semantic subtitle bar (Chinese emotion & trigger labels)
     if latest_fb is not None and (latest_fb.semantic_answer or latest_fb.scene_summary):
         sub_h = max(48, int(round(h * 0.095)))
         draw.rectangle([0, h - sub_h, w, h], fill=(12, 16, 24, 210))
-        emo = latest_fb.emotion or "-"
+        emo_zh = emotion_to_zh(latest_fb.emotion)
+        trig_zh = _TRIGGER_ZH.get(latest_fb.trigger, latest_fb.trigger)
         ans = latest_fb.semantic_answer or latest_fb.scene_summary
-        line1 = f"[Qwen4/{latest_fb.trigger} | 情绪:{emo}] {ans}"
+        line1 = f"[Qwen4/{trig_zh} | 情绪:{emo_zh}] {ans}"
         line2 = f"场景摘要: {latest_fb.scene_summary}" if latest_fb.scene_summary else ""
         draw.text((12, h - sub_h + 6), line1[:85], fill=(255, 240, 160, 255), font=font_md)
         if line2:
@@ -341,6 +354,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             f"| GPU 显存峰值 / 最小余量 / 利用率均值 | `{res['vram_peak_mib']} MiB` / **`{res['vram_free_min_mib']} MiB`** / `{res['gpu_util_avg_pct']}%` |"
         )
 
+    emo_dist_zh = {f"{emotion_to_zh(k)}({k})": v for k, v in (vlm.get("emotion_counts") or {}).items()}
     lines.extend(
         [
             "",
@@ -364,7 +378,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             f"| VLM 触发次数 / 成功次数 | `{vlm['calls']}` / `{vlm['succeeded']}` |",
             f"| VLM 耗时 P50 / P95 / Max | `{vlm['vlm_ms']['p50']} / {vlm['vlm_ms']['p95']} / {vlm['vlm_ms']['max']} ms` |",
             f"| 本地姓名绑定命中次数 | `{vlm['name_bind_hits']}` |",
-            f"| 情绪输出分布 | `{vlm['emotion_counts']}` |",
+            f"| 情绪输出分布（{len(EMOTION_ZH)}类） | `{emo_dist_zh}` |",
             "",
             "## 4. 关键事件与 Qwen4 语义回测时间轴",
             "",
@@ -398,9 +412,10 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
     for item in display_tl:
         ev_str = ", ".join(item.get("events") or [])[:48] or "-"
         ans = (item.get("semantic_answer") or item.get("scene_summary") or "-").replace("|", "｜")
-        emo = item.get("emotion") or "-"
-        pe = item.get("person_emotions") or {}
-        emo_cell = f"{emo}" + (f" / `{pe}`" if pe else "")
+        emo = emotion_to_zh(item.get("emotion")) if item.get("emotion") else "-"
+        pe_raw = item.get("person_emotions") or {}
+        pe_zh = {k: emotion_to_zh(v) for k, v in pe_raw.items()}
+        emo_cell = f"{emo}" + (f" / `{pe_zh}`" if pe_zh else "")
         dist_s = f"{item['distance_m']:.2f}m" if item.get("distance_m") is not None else "-"
         vlm_s = f"{item['vlm_ms']:.0f}ms" if item.get("vlm_ms") else "-"
         lines.append(

@@ -86,6 +86,7 @@ class SemanticTriggerPolicy:
                 (
                     "expression_changed:",
                     "person_entered:",
+                    "person_passing:",
                     "object_presented:",
                     "speaker_changed:",
                 )

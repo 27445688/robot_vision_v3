@@ -202,6 +202,8 @@ class WaveActivityTracker:
     ) -> WaveActivity:
         if keypoints is None or body_box is None or not body_box.is_valid():
             return WaveActivity(False, None, 0, 0.0, 0.0)
+        if body_box.height < thresholds.wave_min_box_height_px:
+            return WaveActivity(False, None, 0, 0.0, 0.0)
 
         body = keypoints.body
         # Shoulder width provides a distance-invariant spatial scale
@@ -230,7 +232,7 @@ class WaveActivityTracker:
                 hist = deque(hist, maxlen=win)
                 hands_hist[hand_name] = hist
             wx, wy, wc = float(body[wrist_idx, 0]), float(body[wrist_idx, 1]), float(body[wrist_idx, 2])
-            if wc < 0.35:
+            if wc < thresholds.wave_min_wrist_conf:
                 continue
             # Elevated above shoulder line (or chest-high when palm is open)
             elev_limit = shoulder_y + (body_box.height * 0.08 if open_palm else 0.0)
@@ -303,18 +305,22 @@ class FacialCueTracker:
         person_id: str,
         keypoints: Keypoints133 | None,
         thresholds: WholeBodyThresholds,
+        *,
+        head_pose: HeadPose | None = None,
     ) -> FacialCueActivity | None:
         if keypoints is None:
+            return None
+        if head_pose is not None and abs(head_pose.yaw_deg) > thresholds.expr_max_yaw_deg:
             return None
         f68 = keypoints.face68
         if f68.shape != (68, 3):
             return None
         needed = (19, 24, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51, 54, 57)
-        if float(np.min(f68[list(needed), 2])) < 0.3:
+        if float(np.min(f68[list(needed), 2])) < 0.35:
             return None
 
         inter_eye = float(np.linalg.norm(f68[45, :2] - f68[36, :2]))
-        if inter_eye < 4.0:
+        if inter_eye < max(4.0, thresholds.expr_min_inter_eye_px):
             return None
 
         # Smile ratio: mouth width + upward lift of mouth corners relative to mouth vertical center

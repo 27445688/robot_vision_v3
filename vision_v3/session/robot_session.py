@@ -467,7 +467,9 @@ class RobotSession:
                 )
                 if p.wave_activity.is_waving and "waving" not in p.gestures:
                     p.gestures.append("waving")
-                p.facial_cue = self.facial_cue_tracker.update(p.person_id, p.keypoints, cal.wholebody)
+                p.facial_cue = self.facial_cue_tracker.update(
+                    p.person_id, p.keypoints, cal.wholebody, head_pose=p.head_pose
+                )
             self.lip_tracker.prune(active_ids)
             self.wave_tracker.prune(active_ids)
             self.facial_cue_tracker.prune(active_ids)

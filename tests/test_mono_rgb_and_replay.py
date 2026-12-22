@@ -599,3 +599,59 @@ def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path:
     md = _render_markdown_report(rep)
     assert "尾段关键VLM输出必须保留" in md
     assert "完整保留全部 VLM 语义行" in md
+    assert "开心" in md
+
+
+def test_passing_motion_vlm_mark_translation_and_emotion_visibility_guard() -> None:
+    from vision_v3.attention.engine import MultiPersonAttentionEngine
+    from vision_v3.config import HostCalibrationConfig, RobotProfile, SemanticVlmConfig
+    from vision_v3.core.types import WorldSnapshot
+    from vision_v3.semantic.service import EMOTION_ZH, UnifiedSemanticService, emotion_to_zh
+    from vision_v3.semantic.vlm_client import FakeVlmClient
+
+    # 1. All 7 canonical emotions map cleanly to Chinese labels
+    assert len(EMOTION_ZH) == 7
+    assert emotion_to_zh("neutral") == "平静"
+    assert emotion_to_zh("happy") == "开心"
+    assert emotion_to_zh("curious") == "好奇"
+
+    # 2. Rapidly walking person triggers motion_state='moving_left' + person_passing event
+    cal = HostCalibrationConfig()
+    fusion = PersonFaceReIDFusion()
+    eng = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    passing_events: list[str] = []
+    last_snap: WorldSnapshot | None = None
+    last_att = None
+    for idx, x1 in enumerate([900.0, 860.0, 815.0, 770.0, 725.0]):
+        p_sit = Person3D(person_id="person_1", body_track_id=1, body_box=Box(300, 170, 410, 310), confidence=0.92)
+        p_walk = Person3D(person_id="person_7", body_track_id=7, body_box=Box(x1, 200, x1 + 95, 420), confidence=0.92)
+        people = fusion.update(
+            people=[p_sit, p_walk],
+            faces=[],
+            now_ms=2000 + idx * 100,
+            thresholds=cal.identity,
+            matcher=lambda _e: (None, 0.0, 0.0),
+            face_reid_skipped=True,
+        )
+        snap = WorldSnapshot("robot_a", StereoFrame("robot_a", idx + 1, 2000 + idx * 100, 2005 + idx * 100, img), people=people)
+        att = eng.step(snap, calibration=cal)
+        passing_events.extend(e for e in att.events if e.startswith("person_passing:"))
+        last_snap, last_att = snap, att
+
+    assert any(e == "person_passing:person_7:moving_left" for e in passing_events)
+    assert last_snap is not None and last_att is not None
+
+    # 3. VLM prompt translates internal 'person_7' -> 'P2' + motion text, and visibility guard clamps
+    # hallucinated non-neutral emotion back to 'neutral' when nobody has a clearly visible face!
+    fake_vlm = FakeVlmClient()
+    svc = UnifiedSemanticService(SemanticVlmConfig(provider="fake"), client=fake_vlm)
+    last_att.events = ["person_passing:person_7:moving_left"]
+    fb = asyncio.run(svc.analyze(last_snap, last_att, trigger="scene_change", calibration=cal))
+    assert "person_7" not in fake_vlm.last_user_prompt
+    assert "P2正向左快速走过" in fake_vlm.last_user_prompt
+    assert "正在向左快速走动" in fake_vlm.last_user_prompt
+    assert "面部看不清" in fake_vlm.last_user_prompt
+    # FakeVlmClient returns 'happy', but neither person has a clear observable face -> clamped to 'neutral'!
+    assert fb.emotion == "neutral"
+    assert all(v == "neutral" for v in fb.person_emotions.values())

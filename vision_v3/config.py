@@ -161,8 +161,12 @@ class WholeBodyThresholds(StrictModel):
     wave_min_reversals: int = Field(default=2, ge=1, le=8)
     wave_min_amplitude_ratio: float = Field(default=0.15, gt=0.02, le=2.0)
     wave_head_exclusion_ratio: float = Field(default=0.28, ge=0.0, le=1.5)
+    wave_min_box_height_px: float = Field(default=110.0, ge=0.0, le=1000.0)
+    wave_min_wrist_conf: float = Field(default=0.50, ge=0.1, le=0.95)
     expr_window_frames: int = Field(default=6, ge=2, le=20)
     expr_delta_threshold: float = Field(default=0.08, gt=0.005, le=1.0)
+    expr_min_inter_eye_px: float = Field(default=18.0, ge=0.0, le=300.0)
+    expr_max_yaw_deg: float = Field(default=38.0, ge=10.0, le=90.0)
 
 
 class IdentityThresholds(StrictModel):
@@ -200,6 +204,8 @@ class AttentionThresholds(StrictModel):
     near_entry_min_box_height_ratio: float = Field(default=0.22, ge=0.0, le=1.0)
     hand_raised_confirm_frames: int = Field(default=3, ge=1, le=30)
     hand_raised_cooldown_ms: int = Field(default=10000, ge=0, le=120000)
+    passing_confirm_frames: int = Field(default=3, ge=1, le=30)
+    passing_cooldown_ms: int = Field(default=8000, ge=0, le=120000)
     weights: AttentionWeights = Field(default_factory=AttentionWeights)
 
 

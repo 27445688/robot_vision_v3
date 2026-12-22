@@ -69,6 +69,9 @@ class MultiPersonAttentionEngine:
         self._hand_raised_streak: dict[str, int] = {}
         self._hand_raised_active: set[str] = set()
         self._last_hand_raised_ms: dict[str, int] = {}
+        self._passing_streak: dict[str, int] = {}
+        self._passing_active: set[str] = set()
+        self._last_passing_ms: dict[str, int] = {}
         self._last_speaker_reported: str | None = None
         self._latest_telemetry: EmbeddedTelemetry | None = None
         self._latest_asr: AsrEvent | None = None
@@ -237,13 +240,19 @@ class MultiPersonAttentionEngine:
             self._person_last_seen_ms.pop(pid, None)
             self._hand_raised_streak.pop(pid, None)
             self._hand_raised_active.discard(pid)
+            self._passing_streak.pop(pid, None)
+            self._passing_active.discard(pid)
             events.append(f"person_left:{pid}")
 
-        # Rising-edge debounced hand_raised + cooldown (never spams every frame while hand stays up)
+        # Rising-edge debounced hand_raised & person_passing + cooldown
         for pid in list(self._hand_raised_streak.keys()):
             if pid not in current_ids:
                 self._hand_raised_streak.pop(pid, None)
                 self._hand_raised_active.discard(pid)
+        for pid in list(self._passing_streak.keys()):
+            if pid not in current_ids:
+                self._passing_streak.pop(pid, None)
+                self._passing_active.discard(pid)
 
         for p in valid_people:
             if p.is_waving:
@@ -262,6 +271,21 @@ class MultiPersonAttentionEngine:
             else:
                 self._hand_raised_streak[p.person_id] = 0
                 self._hand_raised_active.discard(p.person_id)
+
+            if p.motion_state in ("moving_left", "moving_right") and (
+                p.body_box is None or p.body_box.height >= 120.0
+            ):
+                p_streak = self._passing_streak.get(p.person_id, 0) + 1
+                self._passing_streak[p.person_id] = p_streak
+                if p_streak >= att.passing_confirm_frames and p.person_id not in self._passing_active:
+                    self._passing_active.add(p.person_id)
+                    last_pass = self._last_passing_ms.get(p.person_id, -10**9)
+                    if (now_ms - last_pass) >= att.passing_cooldown_ms:
+                        self._last_passing_ms[p.person_id] = now_ms
+                        events.append(f"person_passing:{p.person_id}:{p.motion_state}")
+            else:
+                self._passing_streak[p.person_id] = 0
+                self._passing_active.discard(p.person_id)
 
             if p.expression_changed:
                 hint = (p.facial_cue.cue_hint if p.facial_cue else None) or "shift"

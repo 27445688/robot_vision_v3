@@ -34,6 +34,7 @@ class _TrackMemory:
     person_id: str
     last_box: Box
     last_seen_ms: int
+    seen_frames: int = 1
     velocity_xy_per_s: tuple[float, float] = (0.0, 0.0)
     name: str | None = None
     identity_confidence: float | None = None
@@ -228,6 +229,18 @@ class PersonFaceReIDFusion:
                         mem.velocity_xy_per_s = (0.0, 0.0)
                     mem.last_box = person.body_box
                 mem.last_seen_ms = now_ms
+                mem.seen_frames += 1
+            vx, vy = mem.velocity_xy_per_s
+            person.velocity_px_per_s = (round(vx, 1), round(vy, 1))
+            if (
+                mem.seen_frames >= 2
+                and person.body_box is not None
+                and person.body_box.is_valid()
+                and abs(vx) >= max(45.0, person.body_box.width * 0.85)
+            ):
+                person.motion_state = "moving_left" if vx < 0.0 else "moving_right"
+            else:
+                person.motion_state = "stationary"
             if person.reid_embedding is not None:
                 if mem.reid_ema is None or mem.reid_ema.shape != person.reid_embedding.shape:
                     mem.reid_ema = person.reid_embedding.copy()
