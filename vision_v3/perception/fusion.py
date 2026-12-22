@@ -112,11 +112,15 @@ class PersonFaceReIDFusion:
                 if box is None:
                     continue
                 for pid, mem in self._tracks.items():
-                    if pid in used_pids or (now_ms - mem.last_seen_ms) > 2000:
+                    if pid in used_pids:
+                        continue
+                    age_ms = now_ms - mem.last_seen_ms
+                    if age_ms > 4000:
                         continue
                     pred = mem.predicted_box(now_ms)
                     iou = max(box.iou(pred), box.iou(mem.last_box))
-                    if iou > 0.30:
+                    min_iou = 0.25 if age_ms <= 2000 else 0.40
+                    if iou > min_iou:
                         pairs.append((iou, idx, pid))
             pairs.sort(key=lambda item: item[0], reverse=True)
             matched_idxs: set[int] = set()
@@ -137,7 +141,7 @@ class PersonFaceReIDFusion:
                         continue
                     bcx, bcy = box.center
                     for pid, mem in self._tracks.items():
-                        if pid in used_pids or (now_ms - mem.last_seen_ms) > 1000:
+                        if pid in used_pids or (now_ms - mem.last_seen_ms) > 1500:
                             continue
                         pred = mem.predicted_box(now_ms)
                         if not pred.is_valid():

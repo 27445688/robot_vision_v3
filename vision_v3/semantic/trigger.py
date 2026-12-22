@@ -24,6 +24,7 @@ class SemanticTriggerPolicy:
 
     def __init__(self) -> None:
         self._last_vlm_ms: int = 0
+        self._last_hand_raised_vlm_ms: int = -10**9
         self._last_utterance_id: str | None = None
 
     def evaluate_asr(
@@ -86,7 +87,6 @@ class SemanticTriggerPolicy:
                     "expression_changed:",
                     "person_entered:",
                     "object_presented:",
-                    "hand_raised:",
                     "speaker_changed:",
                 )
             )
@@ -94,6 +94,15 @@ class SemanticTriggerPolicy:
         if significant and elapsed >= thresholds.min_event_interval_ms:
             self._last_vlm_ms = now_ms
             return SemanticTriggerDecision(True, trigger="scene_change", reason=significant[0])
+        raised = [e for e in events if e.startswith("hand_raised:")]
+        if (
+            raised
+            and elapsed >= thresholds.min_event_interval_ms
+            and (now_ms - self._last_hand_raised_vlm_ms) >= thresholds.hand_raised_vlm_cooldown_ms
+        ):
+            self._last_vlm_ms = now_ms
+            self._last_hand_raised_vlm_ms = now_ms
+            return SemanticTriggerDecision(True, trigger="scene_change", reason=raised[0])
         if snapshot.people and elapsed >= thresholds.heartbeat_interval_ms:
             self._last_vlm_ms = now_ms
             return SemanticTriggerDecision(True, trigger="heartbeat", reason="presence_heartbeat")

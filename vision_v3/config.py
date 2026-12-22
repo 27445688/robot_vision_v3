@@ -50,6 +50,7 @@ class FaceReIDPoolConfig(StrictModel):
     max_wait_ms: float = Field(default=6.0, ge=0.0, le=100.0)
     max_queue_size: int = Field(default=256, ge=1)
     identified_refresh_ms: int = Field(default=1000, ge=0, le=30000)
+    unidentified_refresh_ms: int = Field(default=250, ge=0, le=30000)
 
     @field_validator("batch_buckets")
     @classmethod
@@ -150,7 +151,12 @@ class WholeBodyThresholds(StrictModel):
     facing_max_pitch_deg: float = Field(default=24.0, gt=5.0, le=90.0)
     lip_mar_active_threshold: float = Field(default=0.018, gt=0.0)
     lip_window_frames: int = Field(default=8, ge=3, le=30)
+    lip_min_mouth_width_px: float = Field(default=10.0, ge=0.0, le=200.0)
+    lip_min_face_height_px: float = Field(default=42.0, ge=0.0, le=400.0)
+    lip_max_yaw_deg: float = Field(default=48.0, ge=10.0, le=90.0)
     single_finger_min_ratio: float = Field(default=0.12, gt=0.0, le=1.0)
+    hand_raised_min_box_height_px: float = Field(default=90.0, ge=0.0, le=1000.0)
+    hand_raised_min_conf: float = Field(default=0.50, ge=0.1, le=0.95)
     wave_window_frames: int = Field(default=10, ge=4, le=30)
     wave_min_reversals: int = Field(default=2, ge=1, le=8)
     wave_min_amplitude_ratio: float = Field(default=0.15, gt=0.02, le=2.0)
@@ -189,11 +195,17 @@ class AttentionThresholds(StrictModel):
     ambient_switch_margin: float = Field(default=0.2, ge=0.0, le=1.0)
     ambient_switch_dwell_ms: int = Field(default=1500, ge=0)
     directive_default_ttl_ms: int = Field(default=8000, ge=500)
+    person_left_grace_ms: int = Field(default=1000, ge=0, le=15000)
+    far_entry_confirm_frames: int = Field(default=3, ge=1, le=30)
+    near_entry_min_box_height_ratio: float = Field(default=0.22, ge=0.0, le=1.0)
+    hand_raised_confirm_frames: int = Field(default=3, ge=1, le=30)
+    hand_raised_cooldown_ms: int = Field(default=10000, ge=0, le=120000)
     weights: AttentionWeights = Field(default_factory=AttentionWeights)
 
 
 class SemanticTriggerThresholds(StrictModel):
     min_event_interval_ms: int = Field(default=1200, ge=0)
+    hand_raised_vlm_cooldown_ms: int = Field(default=8000, ge=0)
     heartbeat_interval_ms: int = Field(default=6000, ge=500)
     asr_min_chars: int = Field(default=2, ge=1)
     visual_trigger_keywords: list[str] = Field(

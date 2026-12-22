@@ -372,7 +372,30 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             "| :---: | :---: | :---: | :--- | :---: | :--- | :--- | :--- | :---: |",
         ]
     )
-    for item in report["timeline"][:120]:
+    all_tl = report["timeline"]
+    max_rows = 120
+    if len(all_tl) <= max_rows:
+        display_tl = all_tl
+    else:
+        # Always preserve ALL VLM semantic rows first, then evenly sample remaining key events
+        vlm_indices = [
+            i
+            for i, it in enumerate(all_tl)
+            if (it.get("vlm_ms") or 0) > 0 or it.get("trigger") in {"asr", "scene_change", "directive", "heartbeat"}
+        ]
+        selected_idx: set[int] = set(vlm_indices)
+        rem_budget = max(0, max_rows - len(selected_idx))
+        other_indices = [i for i in range(len(all_tl)) if i not in selected_idx]
+        if rem_budget > 0 and other_indices:
+            if len(other_indices) <= rem_budget:
+                selected_idx.update(other_indices)
+            else:
+                step = len(other_indices) / float(rem_budget)
+                for k in range(rem_budget):
+                    selected_idx.add(other_indices[min(len(other_indices) - 1, int(k * step))])
+        display_tl = [all_tl[i] for i in sorted(selected_idx)]
+
+    for item in display_tl:
         ev_str = ", ".join(item.get("events") or [])[:48] or "-"
         ans = (item.get("semantic_answer") or item.get("scene_summary") or "-").replace("|", "｜")
         emo = item.get("emotion") or "-"
@@ -383,7 +406,9 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{item['t_str']}` | {item['frame_id']} | `{item['trigger']}` | `{item['gaze_mode']}` → `{item['gaze_target'] or '-'}` | {dist_s} | {ev_str} | {ans} | {emo_cell} | {vlm_s} |"
         )
-    if not report["timeline"]:
+    if len(display_tl) < len(all_tl):
+        lines.append(f"\n> 注：时间轴共记录 `{len(all_tl)}` 条事件，上表已完整保留全部 VLM 语义行并均匀抽样其余关键事件。")
+    if not all_tl:
         lines.append("| - | - | - | - | - | 无事件触发 | - | - | - |")
 
     if report.get("annotated_video"):
@@ -422,8 +447,8 @@ async def run_video_replay(
     if not math.isfinite(native_fps) or native_fps <= 0.1:
         native_fps = 30.0
     eff_sample_fps = native_fps if sample_fps <= 0 else min(native_fps, float(sample_fps))
-    frame_stride = max(1, int(round(native_fps / max(eff_sample_fps, 0.5))))
-    actual_out_fps = native_fps / float(frame_stride)
+    sample_dt_s = 1.0 / max(eff_sample_fps, 0.5)
+    actual_out_fps = eff_sample_fps
 
     out_dir = output_dir or (Path("benchmarks/results") / f"replay_{video_path.stem}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -502,6 +527,7 @@ async def run_video_replay(
             processed_w, processed_h = native_w, native_h
             raw_idx = 0
             proc_idx = 0
+            next_sample_t_s = 0.0
             base_device_ts_ms = 2000  # >= min_event_interval_ms so initial scene triggers cleanly
             font_sm: Any = None
             font_md: Any = None
@@ -512,8 +538,12 @@ async def run_video_replay(
                     break
                 cur_raw = raw_idx
                 raw_idx += 1
-                if cur_raw % frame_stride != 0:
-                    continue
+                t_video_s = cur_raw / native_fps
+                if eff_sample_fps < native_fps - 1e-6:
+                    if t_video_s + 1e-6 < next_sample_t_s:
+                        continue
+                    while next_sample_t_s <= t_video_s + 1e-6:
+                        next_sample_t_s += sample_dt_s
                 if max_frames > 0 and proc_idx >= max_frames:
                     break
 
@@ -532,7 +562,6 @@ async def run_video_replay(
                         annotated_path = None
 
                 proc_idx += 1
-                t_video_s = cur_raw / native_fps
                 device_ts_ms = base_device_ts_ms + int(round(t_video_s * 1000.0))
 
                 # Inject scripted DOA telemetry if scheduled near current video time
@@ -705,8 +734,9 @@ async def run_video_replay(
                 except Exception:
                     pass
             if sess._pending_async_feedback is not None:
-                trailing_fb = sess._pending_async_feedback
+                pending_item = sess._pending_async_feedback
                 sess._pending_async_feedback = None
+                trailing_fb = pending_item[1] if isinstance(pending_item, tuple) else pending_item
                 _record_vlm(trailing_fb, ["async_flush"])
 
             wall_s = time.perf_counter() - t_wall0
