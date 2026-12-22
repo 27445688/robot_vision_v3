@@ -222,6 +222,7 @@ C:\robot_vision_v3\scripts\start_qwen35_9b_5090.bat mode_a
   - `watchdog_5090.py` 自动收编常驻 `Qwen4 (8888)`（`0` 重复启动）并拉起全 GPU `Vision V3`（`5.05 s` 含 6 引擎预热就绪）；
   - `StereoCameraStreamer` 模拟 2 帧 USB 读帧故障触发自动重开恢复（`camera_reopens = 1`），`10/10` 帧稳定推流并收到 `gaze_target`（3D 距离 `2.024 m`、`ping = 0.78 ms`）及 Qwen4 语义反馈；
   - 实杀 `Vision V3` 子进程模拟线上崩溃 → 看门狗检测退出并在 `2.0 s` 退避后自动拉起新进程（3.0s 就绪），同时 `EdgeVisionWsClient` 自动重连（`reconnect_count = 1`，**崩溃到业务恢复总耗时 `7.52 s`**）并续传帧零报错；
+  - `install_autostart_5090.bat` 默认使用交互式 **`ONLOGON`** 触发器（因 GeForce RTX 5090 运行在 WDDM 驱动模式，Windows Session 0 `SYSTEM` 会隔离隐藏 WDDM CUDA 设备；`start_qwen4_5090.bat` 同步增加 `--device CUDA0` 防止无 GPU 时静默回退 CPU；TCC 数据中心卡可选 `--system-onstart`）；
   - 优雅关停后 `Vision V3` 显存完全归还（`27,963 → 23,350 MiB`），外部常驻 `Qwen4 (8888)` 保持 `200 OK` 未受影响；全套跨平台单测扩展至 **50/50 passed**。
 
 

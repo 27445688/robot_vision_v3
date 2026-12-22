@@ -36,6 +36,7 @@ if "%LOAD_MODE%"=="" set "LOAD_MODE=none"
 if "%LAZY_MODE%"=="" set "LAZY_MODE=off"
 if "%SPEC_TYPE%"=="" set "SPEC_TYPE=none"
 if "%SPEC_DRAFT_MAX%"=="" set "SPEC_DRAFT_MAX=2"
+if "%LLAMA_DEVICE%"=="" set "LLAMA_DEVICE=CUDA0"
 
 if /I "%MODE%"=="mode_b" (
     REM Mode B: Co-located with Fast Layer TensorRT pool (reserves >= 6 GB VRAM)
@@ -54,6 +55,7 @@ if /I "%MODE%"=="mode_b" (
 )
 
 set "EXTRA_ARGS="
+if not "%LLAMA_DEVICE%"=="" if /I not "%LLAMA_DEVICE%"=="auto" set "EXTRA_ARGS=!EXTRA_ARGS! --device %LLAMA_DEVICE%"
 if not "!API_KEY!"=="" set "EXTRA_ARGS=!EXTRA_ARGS! --api-key "!API_KEY!""
 if /I "%REASONING_MODE%"=="off" (
     set "EXTRA_ARGS=%EXTRA_ARGS% --reasoning off --reasoning-budget 0"

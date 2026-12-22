@@ -489,6 +489,15 @@ class WatchdogSupervisor:
     def run_forever(self, *, poll_interval_s: float = 3.0, max_runtime_s: float | None = None) -> None:
         t0 = self._clock()
         self._log(f"started supervising {self.order}; poll={poll_interval_s}s log_dir={self.log_dir}")
+        if os.name == "nt":
+            sess = os.environ.get("SESSIONNAME", "")
+            user = os.environ.get("USERNAME", "")
+            if sess.lower() == "services" or user.upper() == "SYSTEM" or user.endswith("$"):
+                self._log(
+                    "[WARN] Running in Windows Session 0 (SYSTEM/Services). "
+                    "WDDM GeForce GPUs (such as RTX 5090) are hidden from CUDA/TensorRT in Session 0; "
+                    "use install_autostart_5090.bat (default ONLOGON interactive session) for WDDM GPUs."
+                )
         try:
             while not self._stop_event.is_set():
                 self.step()
@@ -524,7 +533,7 @@ def build_5090_specs(
                 cmd=qwen_cmd,
                 cwd=repo_dir,
                 health_url=qwen4_health,
-                startup_grace_s=180.0,
+                startup_grace_s=240.0,
                 failure_threshold=3,
                 backoff_min_s=3.0,
                 backoff_max_s=60.0,
