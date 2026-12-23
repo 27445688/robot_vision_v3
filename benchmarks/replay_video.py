@@ -642,7 +642,7 @@ async def run_video_replay(
                     )
 
                 if step.feedback is not None:
-                    _record_vlm(step.feedback, step.attention.events)
+                    _record_vlm(step.feedback, step.feedback.events)
                 else:
                     gaze_key = (cmd.mode, cmd.target_person_id, cmd.target_name)
                     if gaze_key != prev_gaze_key or step.attention.events:

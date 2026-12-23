@@ -1,19 +1,32 @@
-"""Tests for UnifiedSemanticService, Bounded Decider, Set-of-Mark privacy binding, and degradation."""
+"""Tests for UnifiedSemanticService, trigger policy, Decider, Set-of-Mark binding, and degradation."""
 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import numpy as np
 
 from vision_v3.attention.engine import MultiPersonAttentionEngine
-from vision_v3.config import HostCalibrationConfig, RobotProfile, SemanticVlmConfig
+from vision_v3.config import (
+    GalleryConfig,
+    HostCalibrationConfig,
+    RobotProfile,
+    SemanticTriggerThresholds,
+    SemanticVlmConfig,
+    ServerConfig,
+    ServiceConfig,
+)
 from vision_v3.contracts.messages import AsrEvent
 from vision_v3.core.types import Box, HeadPose, LipActivity, Person3D, StereoFrame, Vec3, WorldSnapshot
+from vision_v3.inference.backends import DetPoseRawOutput, FakeDetPoseBackend, RawPersonDetPose
+from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.semantic.decider import HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, _draw_marks_pil, bind_names, choose_marks
 from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
-from vision_v3.semantic.vlm_client import FakeVlmClient
+from vision_v3.semantic.trigger import SemanticTriggerPolicy
+from vision_v3.semantic.vlm_client import FakeVlmClient, VlmResponse
+from vision_v3.session.manager import SessionManager
 
 
 def _make_scene() -> tuple[WorldSnapshot, Person3D, Person3D]:
@@ -140,3 +153,162 @@ def test_draw_marks_pil_fallback_handles_bgr_and_grayscale() -> None:
     assert out_gray.dtype == np.uint8
     # Purple mark box (BGR = 255, 0, 255) should be rendered cleanly onto converted RGB canvas
     assert np.any((out_gray[:, :, 0] == 255) & (out_gray[:, :, 1] == 0) & (out_gray[:, :, 2] == 255))
+
+
+def _snapshot_at(ts_ms: int, *person_ids: str) -> WorldSnapshot:
+    img = np.zeros((48, 64, 3), dtype=np.uint8)
+    people = [Person3D(pid, None, Box(0, 0, 32, 48), 0.9) for pid in person_ids]
+    return WorldSnapshot("robot_a", StereoFrame("robot_a", ts_ms, ts_ms, ts_ms, img), people=people)
+
+
+def _make_manager(tmp_path: Path, vlm: FakeVlmClient, det: FakeDetPoseBackend | None = None) -> SessionManager:
+    srv = ServerConfig(
+        service=ServiceConfig(clock_log_path=None),
+        semantic_vlm=SemanticVlmConfig(provider="fake"),
+        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+    )
+    pool = SharedGpuInferencePool(srv.gpu_pool, det_pose_backend=det)
+    return SessionManager(srv, gpu_pool=pool, semantic_service=UnifiedSemanticService(srv.semantic_vlm, client=vlm))
+
+
+def test_full_sentence_is_analyzed_even_after_a_partial_pre_trigger() -> None:
+    policy = SemanticTriggerPolicy()
+    stream = [
+        ("你看", False, True),  # first visual partial: pre-trigger once
+        ("你看我手里", False, False),  # further partials of the same utterance are ignored
+        ("你看我手里这个杯子好看吗", True, True),  # the full question must never be dropped
+        ("你看我手里这个杯子好看吗", True, False),  # re-sent final
+        ("你看我手里这个", False, False),  # late partial after the final
+    ]
+    for i, (text, is_final, expected) in enumerate(stream):
+        asr = AsrEvent(robot_id="robot_a", utterance_id="u1", text=text, is_final=is_final, ts_ms=5000 + i * 200)
+        decision = policy.evaluate_asr(asr, now_ms=asr.ts_ms, thresholds=SemanticTriggerThresholds())
+        assert decision.should_run is expected, (text, is_final, decision.reason)
+
+    follow_up = AsrEvent(robot_id="robot_a", utterance_id="u2", text="那这个呢", is_final=False, ts_ms=9000)
+    assert policy.evaluate_asr(follow_up, now_ms=9000, thresholds=SemanticTriggerThresholds()).should_run is True
+
+
+def test_slow_partial_answer_never_arrives_after_the_full_sentence(tmp_path: Path) -> None:
+    class _EchoVlm(FakeVlmClient):
+        """Answers with the utterance it was asked about; the partial is the slower of the two."""
+
+        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+            said = next((ln[6:] for ln in user_prompt.splitlines() if ln.startswith("用户刚才说：")), "")
+            await asyncio.sleep(0.12 if said == "你看" else 0.01)
+            return VlmResponse(text="", structured={"semantic_answer": said}, model="m", provider="fake", latency_ms=1.0)
+
+    mgr = _make_manager(tmp_path, _EchoVlm())
+    broadcast: list[str] = []
+
+    async def run() -> None:
+        sess = mgr.get_or_create("robot_a")
+        img = np.zeros((240, 320, 3), dtype=np.uint8)
+        await sess.process_frame(StereoFrame("robot_a", 1, 5000, 5005, img))
+        sess.add_feedback_listener(lambda _snap, fb, _source: broadcast.append(fb.semantic_answer))
+
+        def say(text: str, is_final: bool):
+            return sess.handle_asr(
+                AsrEvent(robot_id="robot_a", utterance_id="u1", text=text, is_final=is_final, ts_ms=5010)
+            )
+
+        partial = asyncio.create_task(say("你看", False))
+        await asyncio.sleep(0.03)
+        final = await say("你看我手里这个杯子好看吗", True)
+        assert final is not None and final.semantic_answer == "你看我手里这个杯子好看吗"
+        assert await partial is None
+
+    try:
+        asyncio.run(run())
+        assert broadcast == ["你看我手里这个杯子好看吗"]
+    finally:
+        mgr.close()
+
+
+def test_ongoing_state_wakes_vlm_once_despite_detector_flicker() -> None:
+    policy = SemanticTriggerPolicy()
+    thresholds = SemanticTriggerThresholds()
+
+    def run_for(start_ms: int, seconds: int, event: str | None) -> list[str]:
+        fired = []
+        for i in range(seconds * 15):
+            ts = start_ms + i * 67
+            visible = event is not None and i % 5 != 4  # the detector loses the object every 5th frame
+            decision = policy.evaluate_frame(
+                _snapshot_at(ts, "person_1"), [event] if visible else [], thresholds=thresholds
+            )
+            if decision.should_run:
+                fired.append(str(decision.trigger))
+        return fired
+
+    # Holding a cup for a minute: one call for the event, then only the 6 s presence heartbeat
+    first_minute = run_for(100_000, 60, "object_presented:person_1:cup")
+    assert first_minute.count("scene_change") == 1
+    assert 8 <= first_minute.count("heartbeat") <= 10
+
+    # Put down for longer than event_rearm_ms, then picked up again: that is a new event
+    assert "scene_change" not in run_for(161_000, 5, None)
+    assert run_for(166_500, 5, "object_presented:person_1:cup").count("scene_change") == 1
+
+
+def test_event_raised_during_debounce_or_inflight_call_is_not_lost() -> None:
+    thresholds = SemanticTriggerThresholds(min_event_interval_ms=1200, heartbeat_interval_ms=60_000)
+
+    def new_policy() -> SemanticTriggerPolicy:
+        policy = SemanticTriggerPolicy()
+        assert policy.evaluate_frame(
+            _snapshot_at(10_000, "person_1"), ["person_entered:person_1"], thresholds=thresholds
+        ).should_run
+        return policy
+
+    # person_entered is reported on a single frame, here inside the debounce window
+    policy = new_policy()
+    both = ("person_1", "person_2")
+    assert not policy.evaluate_frame(
+        _snapshot_at(10_300, *both), ["person_entered:person_2"], thresholds=thresholds
+    ).should_run
+    late = policy.evaluate_frame(_snapshot_at(11_300, *both), [], thresholds=thresholds)
+    assert late.should_run and late.events == ("person_entered:person_2",)
+    assert not policy.evaluate_frame(_snapshot_at(12_600, *both), [], thresholds=thresholds).should_run
+
+    # ... and here while the previous call is still running
+    policy = new_policy()
+    held = policy.evaluate_frame(
+        _snapshot_at(12_000, *both), ["person_entered:person_2"], thresholds=thresholds, busy=True
+    )
+    assert not held.should_run and held.reason == "semantic_inflight"
+    assert policy.evaluate_frame(_snapshot_at(12_067, *both), [], thresholds=thresholds).events == (
+        "person_entered:person_2",
+    )
+
+    # Somebody who already left again is not worth a call
+    policy = new_policy()
+    policy.evaluate_frame(_snapshot_at(10_300, *both), ["person_entered:person_2"], thresholds=thresholds)
+    assert not policy.evaluate_frame(_snapshot_at(11_300, "person_1"), [], thresholds=thresholds).should_run
+
+
+def test_deferred_newcomer_event_reaches_vlm_prompt_and_feedback(tmp_path: Path) -> None:
+    two_people = {"on": False}
+
+    def scene(_img: np.ndarray) -> DetPoseRawOutput:
+        boxes = [Box(20, 20, 140, 230)] + ([Box(180, 20, 300, 230)] if two_people["on"] else [])
+        return DetPoseRawOutput(people=[RawPersonDetPose(b, 0.9, track_id=i + 1) for i, b in enumerate(boxes)])
+
+    vlm = FakeVlmClient()
+    mgr = _make_manager(tmp_path, vlm, FakeDetPoseBackend(scene_provider=scene))
+
+    async def run() -> None:
+        sess = mgr.get_or_create("robot_a")
+        img = np.zeros((240, 320, 3), dtype=np.uint8)
+        assert (await sess.process_frame(StereoFrame("robot_a", 1, 5000, 5005, img))).feedback is not None
+        two_people["on"] = True
+        assert (await sess.process_frame(StereoFrame("robot_a", 2, 5300, 5305, img))).feedback is None
+        step = await sess.process_frame(StereoFrame("robot_a", 3, 6300, 6305, img))
+        assert step.feedback is not None and step.feedback.trigger == "scene_change"
+        assert step.feedback.events[0] == "person_entered:person_2"
+        assert "person_entered:person_2" in vlm.last_user_prompt
+
+    try:
+        asyncio.run(run())
+    finally:
+        mgr.close()

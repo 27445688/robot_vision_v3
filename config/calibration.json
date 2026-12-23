@@ -30,6 +30,7 @@
   },
   "identity": {
     "face_similarity_threshold": 0.42,
+    "face_reject_similarity": 0.25,
     "face_min_margin": 0.05,
     "face_vote_window": 7,
     "face_min_votes": 4,
@@ -59,6 +60,7 @@
   },
   "semantic_trigger": {
     "min_event_interval_ms": 1200,
+    "event_rearm_ms": 3000,
     "heartbeat_interval_ms": 6000,
     "asr_min_chars": 2,
     "visual_trigger_keywords": [

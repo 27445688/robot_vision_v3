@@ -6,14 +6,17 @@ from pathlib import Path
 
 import numpy as np
 
-from vision_v3.config import load_server_config
+from vision_v3.config import StereoCameraProfile, load_server_config
+from vision_v3.core.types import StereoFrame
 from vision_v3.inference.gpu_backends import (
     COCO91_LABELS,
     GpuFaceReIDBackend,
+    GpuStereoDepthBackend,
     _l2_normalize,
     _nms_xyxy,
     _preprocess_osnet_crops,
 )
+from vision_v3.inference.pool import build_stereo_input
 from vision_v3.inference.trt_runtime import resolve_model_path
 
 
@@ -96,3 +99,25 @@ def test_resolve_model_path_and_scrfd_dynamic_batch_decode(tmp_path: Path) -> No
         assert boxes.shape == (1, 4)
         assert scores.shape == (1,) and scores[0] > 0.9
         assert kps.shape == (1, 5, 2)
+
+
+def test_stereo_backend_depth_is_metric_at_any_eye_resolution() -> None:
+    profile = StereoCameraProfile()  # calibrated at 1280x720, fx=960, baseline 65 mm
+    true_depth_m = 1.25
+
+    class _MockStereoRunner:
+        input_names = ["left_image", "right_image"]
+
+        def run(self, inputs):
+            batch, _c, height, width = inputs["left_image"].shape
+            # Disparity a real matcher sees for this camera once the eye is resized to the engine width
+            disparity = profile.fx * (width / profile.eye_width) * profile.baseline_m / true_depth_m
+            return {"disp": np.full((batch, 1, height, width), disparity, dtype=np.float32)}
+
+    backend = GpuStereoDepthBackend("unused.engine", input_width=480, input_height=256)
+    backend._runner = _MockStereoRunner()  # type: ignore[assignment]
+    for width, height in ((640, 480), (1280, 720), (1920, 1080)):
+        eye = np.zeros((height, width, 3), dtype=np.uint8)
+        request = build_stereo_input(StereoFrame("r", 1, 0, 0, eye, eye), profile)
+        depth = backend.infer_batch([request], 1)[0].depth_map_m
+        assert np.allclose(depth, true_depth_m, atol=1e-3), (width, height, float(depth.mean()))

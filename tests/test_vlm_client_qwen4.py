@@ -295,3 +295,34 @@ def test_httpx_streaming_sse_parsing_and_total_deadline() -> None:
         assert closed_flag is True
 
     asyncio.run(run_fast_and_slow())
+
+
+def test_aclose_really_closes_the_http_pool() -> None:
+    pytest.importorskip("httpx")
+    state = _MockOpenAIState(delay_s=0.0)
+    server, base_url = _start_mock_server(state)
+    cfg = SemanticVlmConfig(
+        provider="llama_cpp",
+        base_url=base_url,
+        model="Qwen4-35B-A3B",
+        fallback_base_url=base_url,
+        fallback_model="Qwen4-35B-A3B",
+    )
+
+    async def run() -> None:
+        client = OpenAICompatVlmClient(cfg)
+        assert (await client.health_check())["ok"] is True
+        primary, fallback = client._primary_client, client._fallback_client
+        await client.aclose()
+        assert primary.is_closed and fallback.is_closed
+
+        # Closing twice is harmless, and later use opens a fresh pool
+        await client.aclose()
+        assert (await client.health_check())["ok"] is True
+        await client.aclose()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()

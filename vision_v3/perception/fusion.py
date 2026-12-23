@@ -6,6 +6,9 @@ identity hold, and upgrades it with:
   2. Body appearance ReID embedding memory (re-identifies people after turning away,
      crowd occlusion, or briefly leaving and re-entering the camera view)
   3. Strict same-frame uniqueness (never assigns the same name to two people in one frame)
+
+Evidence order: a clearly visible face outranks body appearance and turn-away hold. Similar clothes
+can recover a name while the face cannot be judged, but never contradict a face that has been.
 """
 
 from __future__ import annotations
@@ -43,6 +46,10 @@ class _TrackMemory:
     last_liveness_ok: bool = True
     last_liveness_depth_std_m: float | None = None
     vote_history: deque[str | None] = field(default_factory=lambda: deque(maxlen=12))
+    name_from_face: bool = False  # False when ``name`` was only recovered from body appearance
+    face_judged: bool = False  # a clear face has been seen on this track
+    face_resembles: str | None = None  # who that face looks like, None = nobody in the gallery
+    face_conflicts: int = 0  # consecutive clear faces that contradict ``name``
 
     def predicted_box(self, now_ms: int) -> Box:
         dt_ms = now_ms - self.last_seen_ms
@@ -83,9 +90,18 @@ def _face_box_from_keypoints(person: Person3D) -> Box | None:
 class PersonFaceReIDFusion:
     """Per-robot stateful tracker/fuser binding bodies, faces, gallery names, and ReID."""
 
-    def __init__(self, *, minimum_face_score: float = 0.55, ambiguity_margin: float = 0.08) -> None:
+    def __init__(
+        self,
+        *,
+        minimum_face_score: float = 0.55,
+        ambiguity_margin: float = 0.08,
+        clear_face_min_px: float = 40.0,
+        clear_face_max_yaw_deg: float = 45.0,
+    ) -> None:
         self.minimum_face_score = minimum_face_score
         self.ambiguity_margin = ambiguity_margin
+        self.clear_face_min_px = clear_face_min_px
+        self.clear_face_max_yaw_deg = clear_face_max_yaw_deg
         self._tracks: dict[str, _TrackMemory] = {}
         self._reid_name_bank: dict[str, tuple[np.ndarray, int]] = {}  # name -> (reid_vec, last_ms)
         self._next_local_id = 1
@@ -186,6 +202,38 @@ class PersonFaceReIDFusion:
         upper = 1.0 - min(1.0, abs(vert - 0.18) / 0.44)
         return containment * 0.50 + horiz * 0.25 + upper * 0.25
 
+    def _is_clear_face(self, person: Person3D) -> bool:
+        """Whether a low gallery score means "someone else" rather than "too small or side-on to tell"."""
+        if person.face is None or min(person.face.box.width, person.face.box.height) < self.clear_face_min_px:
+            return False
+        if person.head_pose is None:
+            # Landmarks were available but too weak for a head pose: the face is not clearly visible
+            return person.keypoints is None
+        return abs(person.head_pose.yaw_deg) <= self.clear_face_max_yaw_deg
+
+    @staticmethod
+    def _judge_face(mem: _TrackMemory, resembles: str | None, thresholds: IdentityThresholds) -> None:
+        """Record who a clear face looks like and revoke a track name it contradicts.
+
+        A name confirmed by face votes takes as many contradicting faces to revoke as it took votes
+        to confirm, so one blurred frame changes nothing. A name borrowed from body appearance goes
+        at the first contradiction.
+        """
+        mem.face_judged = True
+        mem.face_resembles = resembles
+        if mem.name is None or resembles == mem.name:
+            mem.face_conflicts = 0
+            return
+        mem.face_conflicts += 1
+        if mem.face_conflicts >= (thresholds.face_min_votes if mem.name_from_face else 1):
+            mem.vote_history = deque(
+                (v for v in mem.vote_history if v != mem.name), maxlen=mem.vote_history.maxlen
+            )
+            mem.name = None
+            mem.identity_confidence = None
+            mem.name_from_face = False
+            mem.face_conflicts = 0
+
     def update(
         self,
         *,
@@ -281,7 +329,7 @@ class PersonFaceReIDFusion:
                     crowded.add(people[j].person_id)
 
         # 4. Run face gallery matching + voting + ReID appearance binding
-        claimed_names: dict[str, tuple[float, int]] = {}  # name -> (confidence, person_index)
+        claimed_names: dict[str, tuple[tuple[bool, float], int]] = {}  # name -> (rank, person_index)
         for idx, person in enumerate(people):
             mem = self._tracks[person.person_id]
             if mem.vote_history.maxlen != max(1, thresholds.face_vote_window):
@@ -296,6 +344,10 @@ class PersonFaceReIDFusion:
                     and margin >= thresholds.face_min_margin
                 )
                 mem.vote_history.append(name if accepted else None)
+                if accepted:
+                    self._judge_face(mem, name, thresholds)
+                elif self._is_clear_face(person):
+                    self._judge_face(mem, name if score >= thresholds.face_reject_similarity else None, thresholds)
                 counts = Counter(v for v in mem.vote_history if v is not None)
                 if counts:
                     top_name, top_votes = counts.most_common(1)[0]
@@ -307,9 +359,11 @@ class PersonFaceReIDFusion:
                         person.face.identity_state = "identified"
                         person.face.identity_confidence = person.identity_confidence
                         mem.name = top_name
+                        mem.name_from_face = True
                         mem.identity_confidence = person.identity_confidence
                         mem.name_confirmed_ms = now_ms
-                        if mem.reid_ema is not None:
+                        # Only learn an appearance while the face in this very frame confirms the name
+                        if mem.reid_ema is not None and accepted and name == top_name:
                             self._reid_name_bank[top_name] = (mem.reid_ema.copy(), now_ms)
                         matched_now = True
                     else:
@@ -354,7 +408,9 @@ class PersonFaceReIDFusion:
                     best_reid_name is not None
                     and best_reid_sim >= thresholds.reid_similarity_threshold
                     and (best_reid_sim - max(0.0, second_reid_sim)) >= 0.05
+                    and (not mem.face_judged or mem.face_resembles == best_reid_name)
                 ):
+                    mem.name_from_face = mem.name_from_face and mem.name == best_reid_name
                     person.name = best_reid_name
                     person.identity_state = "identified"
                     person.identity_confidence = round(best_reid_sim, 4)
@@ -363,17 +419,18 @@ class PersonFaceReIDFusion:
                     mem.name_confirmed_ms = now_ms
 
             if person.name and person.identity_state == "identified":
-                conf = float(person.identity_confidence or 0.0)
+                # Face and body similarities are on different scales, so compare the kind of evidence first
+                rank = (mem.name_from_face, float(person.identity_confidence or 0.0))
                 prev = claimed_names.get(person.name)
                 if prev is None:
-                    claimed_names[person.name] = (conf, idx)
-                elif conf > prev[0]:
+                    claimed_names[person.name] = (rank, idx)
+                elif rank > prev[0]:
                     # Enforce same-frame uniqueness: drop weaker duplicate name
                     loser = people[prev[1]]
                     loser.name = None
                     loser.identity_state = "unknown" if loser.face else "no_face"
                     loser.identity_confidence = None
-                    claimed_names[person.name] = (conf, idx)
+                    claimed_names[person.name] = (rank, idx)
                 else:
                     person.name = None
                     person.identity_state = "unknown" if person.face else "no_face"
