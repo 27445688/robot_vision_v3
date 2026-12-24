@@ -199,38 +199,42 @@ class RobotSession:
         now_ms: int,
         cal: HostCalibrationConfig,
     ) -> bool:
-        """Skip per-frame FaceReID when every detected body matches an already-identified track."""
-        refresh_ms = self.gpu_pool.config.face_reid.identified_refresh_ms
-        if refresh_ms <= 0:
+        """Gate per-frame FaceReID: skip stably identified tracks (identified_refresh_ms) and
+        throttle already-checked anonymous/no-face tracks (unidentified_refresh_ms), while waking
+        immediately for newcomers, pending vote accumulation, or crowd overlap.
+        """
+        cfg_fr = self.gpu_pool.config.face_reid
+        id_refresh_ms = cfg_fr.identified_refresh_ms
+        unid_refresh_ms = cfg_fr.unidentified_refresh_ms
+        if id_refresh_ms <= 0 and unid_refresh_ms <= 0:
             return True
         people = det_out.people[: self.gpu_pool.config.det_pose.max_people_per_frame]
         if not people:
             return False
-        if (
-            self._last_face_reid_ms <= 0
-            or now_ms < self._last_face_reid_ms
-            or (now_ms - self._last_face_reid_ms) >= refresh_ms
-        ):
+        if self._last_face_reid_ms <= 0 or now_ms < self._last_face_reid_ms:
+            return True
+        elapsed_ms = now_ms - self._last_face_reid_ms
+        if id_refresh_ms > 0 and elapsed_ms >= id_refresh_ms:
             return True
         prev_snap = self.frame_ring.latest()
         if prev_snap is None or not prev_snap.people:
             return True
-        prev_identified = [
-            p
-            for p in prev_snap.people
-            if p.identity_state == "identified" and p.name and p.body_box is not None and p.liveness_ok
-        ]
-        if len(people) > len(prev_identified):
-            return True
+        # Always run immediately if any two bodies overlap closely
         for i in range(len(people)):
             for j in range(i + 1, len(people)):
                 if people[i].box.iou(people[j].box) >= cal.identity.crowd_iou:
                     return True
+
+        prev_tracked = [p for p in prev_snap.people if p.body_box is not None and p.liveness_ok]
+        if len(people) > len(prev_tracked):
+            return True
+
         used_prev: set[int] = set()
+        all_identified = True
         for raw_p in people:
             best_idx: int | None = None
             best_score = -1.0
-            for idx, prev_p in enumerate(prev_identified):
+            for idx, prev_p in enumerate(prev_tracked):
                 if idx in used_prev or prev_p.body_box is None:
                     continue
                 if raw_p.track_id is not None and prev_p.body_track_id == raw_p.track_id:
@@ -242,9 +246,18 @@ class RobotSession:
                     best_idx = idx
                     best_score = iou
             if best_idx is None:
-                return True
+                return True  # brand-new person entered -> wake FaceReID immediately
             used_prev.add(best_idx)
-        return False
+            matched_prev = prev_tracked[best_idx]
+            if matched_prev.identity_state == "pending" or self.fusion.has_face_conflict(matched_prev.person_id):
+                return True  # actively accumulating face votes or verifying a contradicting clear face
+            if not (matched_prev.identity_state == "identified" and matched_prev.name):
+                all_identified = False
+
+        if all_identified:
+            return id_refresh_ms <= 0 or elapsed_ms >= id_refresh_ms
+        # Every person matches a non-pending anonymous/no-face track -> throttle by unidentified_refresh_ms
+        return unid_refresh_ms <= 0 or elapsed_ms >= unid_refresh_ms
 
     async def process_frame(self, frame: StereoFrame) -> FrameStepResult:
         """Process one frame for this robot (serialized per-robot across reconnects/HTTP+WS)."""
@@ -434,13 +447,21 @@ class RobotSession:
                             p.body_azimuth_deg = az
                             p.body_elevation_deg = el
 
-                p.lip_activity = self.lip_tracker.update(p.person_id, p.keypoints, cal.wholebody)
+                p.lip_activity = self.lip_tracker.update(
+                    p.person_id,
+                    p.keypoints,
+                    cal.wholebody,
+                    head_pose=p.head_pose,
+                    face_box=(p.face.box if p.face is not None else None),
+                )
                 p.wave_activity = self.wave_tracker.update(
                     p.person_id, p.keypoints, p.body_box, p.gestures, cal.wholebody
                 )
                 if p.wave_activity.is_waving and "waving" not in p.gestures:
                     p.gestures.append("waving")
-                p.facial_cue = self.facial_cue_tracker.update(p.person_id, p.keypoints, cal.wholebody)
+                p.facial_cue = self.facial_cue_tracker.update(
+                    p.person_id, p.keypoints, cal.wholebody, head_pose=p.head_pose
+                )
             self.lip_tracker.prune(active_ids)
             self.wave_tracker.prune(active_ids)
             self.facial_cue_tracker.prune(active_ids)

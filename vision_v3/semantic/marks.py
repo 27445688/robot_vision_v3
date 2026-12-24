@@ -163,26 +163,40 @@ def draw_marks(image_bgr: np.ndarray, marks: list[Mark]) -> np.ndarray:
 
 
 def bind_names(text: str, marks: list[Mark]) -> tuple[str, set[int]]:
-    """Replace ``【1】`` / ``[P1]`` / bare ``P1`` tags with local names on first mention."""
+    """Replace ``【1】`` / ``[P1]`` / bare ``P1`` tags with local names on first mention.
+
+    For unnamed marks (``mark.name is None``), preserve ``P{n}`` on first mention so Chinese
+    subjects never vanish into broken sentences (e.g. ``办公室内，和正在工作``), while still
+    dropping repeated bracketed tags (e.g. ``P1【1】`` -> ``P1``) and unknown hallucinated tags.
+    """
     names = {m.number: m.name for m in marks if m.name}
+    known_nums = {m.number for m in marks}
     used: set[int] = set()
+    mentioned_unnamed: set[int] = set()
 
     def replace(match: re.Match[str]) -> str:
         bracketed = match.group(1)
         if bracketed is not None:
             num = int(bracketed)
-            if num in names and num not in used:
+            if num in names:
+                if num not in used:
+                    used.add(num)
+                    return f"（{names[num]}）"
+                return ""
+            if num in known_nums and num not in mentioned_unnamed:
+                mentioned_unnamed.add(num)
+                return f"P{num}"
+            return ""
+        # Standalone bare P1/P2 token: bind known named marks; track unnamed marks to avoid P1【1】 duplication.
+        num = int(match.group(2))
+        if num in names:
+            if num not in used:
                 used.add(num)
                 return f"（{names[num]}）"
-            return ""
-        # Standalone bare P1/P2 token: only replace known named marks so unrelated codes (e.g. P50) stay intact.
-        num = int(match.group(2))
-        if num not in names:
-            return match.group(0)
-        if num not in used:
-            used.add(num)
-            return f"（{names[num]}）"
-        return names[num]
+            return names[num]
+        if num in known_nums:
+            mentioned_unnamed.add(num)
+        return match.group(0)
 
     return _TAG.sub(replace, text or ""), used
 

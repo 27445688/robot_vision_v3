@@ -208,7 +208,9 @@ def test_seat_takeover_revokes_the_previous_name_for_good() -> None:
     assert seat.see(1, face=0.6, frames=8) == "Alice"
     # Somebody else slides into the same body track, in entirely different clothes
     other_clothes = _unit(9, 512)
-    assert seat.see(1, face=0.05, body=other_clothes, frames=IdentityThresholds().face_min_votes) is None
+    assert seat.see(1, face=0.05, body=other_clothes, frames=1) == "Alice"
+    assert seat.fusion.has_face_conflict("person_1") is True
+    assert seat.see(1, face=0.05, body=other_clothes, frames=IdentityThresholds().face_min_votes - 1) is None
     assert seat.see(1, face=None, body=other_clothes, frames=150) is None
     # Their clothes were not learned as Alice's while her name was still on the track
     seat.now_ms += 5000

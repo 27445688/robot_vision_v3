@@ -26,7 +26,8 @@
       "batch_buckets": [1, 4, 8, 16, 32],
       "max_wait_ms": 6.0,
       "max_queue_size": 256,
-      "identified_refresh_ms": 1000
+      "identified_refresh_ms": 1000,
+      "unidentified_refresh_ms": 250
     },
     "stereo_depth": {
       "backend": "disabled",

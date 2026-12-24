@@ -37,6 +37,7 @@ class _TrackMemory:
     person_id: str
     last_box: Box
     last_seen_ms: int
+    seen_frames: int = 1
     velocity_xy_per_s: tuple[float, float] = (0.0, 0.0)
     name: str | None = None
     identity_confidence: float | None = None
@@ -106,6 +107,11 @@ class PersonFaceReIDFusion:
         self._reid_name_bank: dict[str, tuple[np.ndarray, int]] = {}  # name -> (reid_vec, last_ms)
         self._next_local_id = 1
 
+    def has_face_conflict(self, person_id: str) -> bool:
+        """True when a named track recently saw a contradicting clear face (wakes FaceReID)."""
+        mem = self._tracks.get(person_id)
+        return mem is not None and mem.face_conflicts > 0
+
     def _assign_body_ids(self, people: list[Person3D], now_ms: int) -> None:
         """Assign unique per-frame person IDs via explicit tracker IDs or 2-stage velocity-predicted IoU."""
         used_pids: set[str] = set()
@@ -128,11 +134,15 @@ class PersonFaceReIDFusion:
                 if box is None:
                     continue
                 for pid, mem in self._tracks.items():
-                    if pid in used_pids or (now_ms - mem.last_seen_ms) > 2000:
+                    if pid in used_pids:
+                        continue
+                    age_ms = now_ms - mem.last_seen_ms
+                    if age_ms > 4000:
                         continue
                     pred = mem.predicted_box(now_ms)
                     iou = max(box.iou(pred), box.iou(mem.last_box))
-                    if iou > 0.30:
+                    min_iou = 0.25 if age_ms <= 2000 else 0.40
+                    if iou > min_iou:
                         pairs.append((iou, idx, pid))
             pairs.sort(key=lambda item: item[0], reverse=True)
             matched_idxs: set[int] = set()
@@ -153,7 +163,7 @@ class PersonFaceReIDFusion:
                         continue
                     bcx, bcy = box.center
                     for pid, mem in self._tracks.items():
-                        if pid in used_pids or (now_ms - mem.last_seen_ms) > 1000:
+                        if pid in used_pids or (now_ms - mem.last_seen_ms) > 1500:
                             continue
                         pred = mem.predicted_box(now_ms)
                         if not pred.is_valid():
@@ -203,7 +213,7 @@ class PersonFaceReIDFusion:
         return containment * 0.50 + horiz * 0.25 + upper * 0.25
 
     def _is_clear_face(self, person: Person3D) -> bool:
-        """Whether a low gallery score means "someone else" rather than "too small or side-on to tell"."""
+        """Whether a low gallery score means 'someone else' rather than 'too small or side-on to tell'."""
         if person.face is None or min(person.face.box.width, person.face.box.height) < self.clear_face_min_px:
             return False
         if person.head_pose is None:
@@ -272,6 +282,18 @@ class PersonFaceReIDFusion:
                         mem.velocity_xy_per_s = (0.0, 0.0)
                     mem.last_box = person.body_box
                 mem.last_seen_ms = now_ms
+                mem.seen_frames += 1
+            vx, vy = mem.velocity_xy_per_s
+            person.velocity_px_per_s = (round(vx, 1), round(vy, 1))
+            if (
+                mem.seen_frames >= 2
+                and person.body_box is not None
+                and person.body_box.is_valid()
+                and abs(vx) >= max(45.0, person.body_box.width * 0.85)
+            ):
+                person.motion_state = "moving_left" if vx < 0.0 else "moving_right"
+            else:
+                person.motion_state = "stationary"
             if person.reid_embedding is not None:
                 if mem.reid_ema is None or mem.reid_ema.shape != person.reid_embedding.shape:
                     mem.reid_ema = person.reid_embedding.copy()

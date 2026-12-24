@@ -64,7 +64,8 @@ def estimate_person_distance_mono(
         return None
     fx, fy, _cx, _cy = scaled_intrinsics(profile, frame_width=frame_width, frame_height=frame_height)
     yaw_deg = abs(person.head_pose.yaw_deg) if person.head_pose is not None else 0.0
-    yaw_cos = max(0.55, math.cos(math.radians(min(55.0, yaw_deg))))
+    yaw_cos = max(0.50, math.cos(math.radians(min(60.0, yaw_deg))))
+    is_profile = yaw_deg > 35.0
 
     estimates: list[tuple[float, float]] = []  # (z_m, weight)
 
@@ -72,39 +73,48 @@ def estimate_person_distance_mono(
         f68 = person.keypoints.face68
         body = person.keypoints.body
 
-        # Cue 1: Outer eye-corner span (face68[36] to face68[45] ~ 9.5 cm), yaw-compensated
-        if f68[36, 2] >= 0.35 and f68[45, 2] >= 0.35 and yaw_deg <= 48.0:
+        # Cue 1: Outer eye-corner span (face68[36] to face68[45] ~ 9.5 cm), frontal/near-frontal only
+        if f68[36, 2] >= 0.35 and f68[45, 2] >= 0.35 and yaw_deg <= 35.0:
             eye_px = _dist_px(f68[36, :2], f68[45, :2])
             if eye_px >= 6.0:
                 z_eye = (fx * cfg.eye_outer_span_m * yaw_cos) / eye_px
                 if 0.20 <= z_eye <= 6.0:
                     estimates.append((z_eye, 0.50))
 
-        # Cue 2: Eyebrow midpoint (19, 24) to chin (8) vertical face height (~13.5 cm), yaw-invariant
+        # Cue 2: Eyebrow midpoint (19, 24) to chin (8) vertical face height (~13.5 cm), yaw-invariant!
         if f68[8, 2] >= 0.35 and (f68[19, 2] >= 0.35 or f68[24, 2] >= 0.35):
             brow_pts = [f68[idx, :2] for idx in (19, 24) if f68[idx, 2] >= 0.35]
             brow_mid = np.mean(brow_pts, axis=0)
             face_h_px = _dist_px(brow_mid, f68[8, :2])
-            if face_h_px >= 10.0:
+            if face_h_px >= 8.0:
                 z_face_h = (fy * cfg.face_height_m) / face_h_px
                 if 0.20 <= z_face_h <= 6.0:
-                    estimates.append((z_face_h, 0.35))
+                    estimates.append((z_face_h, 0.55 if is_profile else 0.35))
 
-        # Cue 3: Shoulder span (body[5] to body[6] ~ 38 cm), strong fallback when turned away
+        # Cue 3: Shoulder span (body[5] to body[6] ~ 38 cm), yaw-compensated for side/seated profiles
         if body[5, 2] >= 0.35 and body[6, 2] >= 0.35:
             sh_px = _dist_px(body[5, :2], body[6, :2])
-            if sh_px >= 16.0:
-                z_sh = (fx * cfg.shoulder_width_m) / sh_px
+            if sh_px >= 14.0:
+                z_sh = (fx * cfg.shoulder_width_m * yaw_cos) / sh_px
                 if 0.25 <= z_sh <= 6.0:
-                    estimates.append((z_sh, 0.25))
+                    estimates.append((z_sh, 0.14 if is_profile else 0.25))
 
-    # Cue 4: Fallback to face bounding-box width (~14.5 cm) when keypoints are absent
-    if not estimates and person.face is not None and person.face.box.is_valid():
-        fw_px = person.face.box.width
-        if fw_px >= 12.0:
-            z_fb = (fx * 0.145) / fw_px
-            if 0.20 <= z_fb <= 6.0:
-                estimates.append((z_fb, 0.20))
+    # Cue 4: Vertical face bounding-box height (~18.0 cm, yaw-invariant!) as strong profile/fallback cue
+    if person.face is not None and person.face.box.is_valid():
+        fh_px = person.face.box.height
+        if fh_px >= 12.0:
+            z_fh = (fy * 0.180) / fh_px
+            if 0.20 <= z_fh <= 6.0 and (not estimates or is_profile):
+                estimates.append((z_fh, 0.35 if is_profile else 0.25))
+
+    # Cue 5: Conservative seated/upper-body bbox width fallback when all face & shoulder landmarks are occluded
+    if not estimates and person.body_box is not None and person.body_box.is_valid():
+        bw = person.body_box.width
+        bh = person.body_box.height
+        if bw >= 24.0 and bh >= 32.0:
+            z_box = (fx * 0.42 * yaw_cos) / bw
+            if 0.35 <= z_box <= 6.0:
+                estimates.append((z_box, 0.15))
 
     if not estimates:
         return None

@@ -10,12 +10,14 @@ from vision_v3.contracts.messages import AsrEvent, VisionDirective
 from vision_v3.core.types import WorldSnapshot
 
 _URGENT_EVENT_PREFIX = "person_waving:"
+_HAND_RAISED_PREFIX = "hand_raised:"
 _TRIGGER_EVENT_PREFIXES = (
     _URGENT_EVENT_PREFIX,
     "expression_changed:",
     "person_entered:",
+    "person_passing:",
     "object_presented:",
-    "hand_raised:",
+    _HAND_RAISED_PREFIX,
     "speaker_changed:",
 )
 
@@ -35,6 +37,7 @@ class SemanticTriggerPolicy:
 
     def __init__(self) -> None:
         self._last_vlm_ms: int = 0
+        self._last_hand_raised_vlm_ms: int = -10**9
         self._partial_utterance_id: str | None = None
         self._final_utterance_id: str | None = None
         self._pending_events: list[str] = []  # raised, but no VLM call has covered them yet
@@ -109,12 +112,19 @@ class SemanticTriggerPolicy:
         if self._pending_events:
             # Waving is an urgent social greeting trigger with shorter debounce (400ms)
             urgent = next((e for e in self._pending_events if e.startswith(_URGENT_EVENT_PREFIX)), None)
+            only_hand_raised = all(e.startswith(_HAND_RAISED_PREFIX) for e in self._pending_events)
             debounce_ms = thresholds.min_event_interval_ms
             if urgent is not None:
                 debounce_ms = min(400, debounce_ms)
-            if elapsed >= debounce_ms:
+            hand_raised_ok = (
+                not only_hand_raised
+                or (now_ms - self._last_hand_raised_vlm_ms) >= thresholds.hand_raised_vlm_cooldown_ms
+            )
+            if elapsed >= debounce_ms and hand_raised_ok:
                 if busy:
                     return SemanticTriggerDecision(False, reason="semantic_inflight")
+                if any(e.startswith(_HAND_RAISED_PREFIX) for e in self._pending_events):
+                    self._last_hand_raised_vlm_ms = now_ms
                 return self._fire_frame("scene_change", urgent or self._pending_events[0], now_ms)
         if snapshot.people and elapsed >= thresholds.heartbeat_interval_ms:
             if busy:
@@ -145,7 +155,12 @@ class SemanticTriggerPolicy:
                 self._pending_events.append(event)
         # Event format is "<kind>:<person_id>[:<detail>]"; nobody is left to describe once they are gone
         visible = {p.person_id for p in snapshot.people}
-        self._pending_events = [e for e in self._pending_events if e.split(":", 2)[1] in visible]
+        kept: list[str] = []
+        for e in self._pending_events:
+            parts = e.split(":", 2)
+            if len(parts) < 2 or parts[1] in visible:
+                kept.append(e)
+        self._pending_events = kept
 
     def _fire_frame(
         self, trigger: Literal["scene_change", "heartbeat"], reason: str, now_ms: int

@@ -306,7 +306,7 @@ def test_deferred_newcomer_event_reaches_vlm_prompt_and_feedback(tmp_path: Path)
         step = await sess.process_frame(StereoFrame("robot_a", 3, 6300, 6305, img))
         assert step.feedback is not None and step.feedback.trigger == "scene_change"
         assert step.feedback.events[0] == "person_entered:person_2"
-        assert "person_entered:person_2" in vlm.last_user_prompt
+        assert "P2刚进入画面" in vlm.last_user_prompt
 
     try:
         asyncio.run(run())

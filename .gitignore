@@ -15,3 +15,4 @@ data/
 *.sqlite3-shm
 *.sqlite3-wal
 benchmarks/results/marked_input_*.jpg
+benchmarks/results/replay_*/

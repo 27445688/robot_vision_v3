@@ -65,6 +65,14 @@ class MultiPersonAttentionEngine:
         self._challenger_id: str | None = None
         self._challenger_since_ms: int = 0
         self._known_people: set[str] = set()
+        self._person_last_seen_ms: dict[str, int] = {}
+        self._pending_entry_streak: dict[str, int] = {}
+        self._hand_raised_streak: dict[str, int] = {}
+        self._hand_raised_active: set[str] = set()
+        self._last_hand_raised_ms: dict[str, int] = {}
+        self._passing_streak: dict[str, int] = {}
+        self._passing_active: set[str] = set()
+        self._last_passing_ms: dict[str, int] = {}
         self._last_speaker_reported: str | None = None
         self._latest_telemetry: EmbeddedTelemetry | None = None
         self._latest_asr: AsrEvent | None = None
@@ -180,26 +188,106 @@ class MultiPersonAttentionEngine:
         valid_people: list[Person3D],
         active_speaker: Person3D | None,
         calibration: HostCalibrationConfig,
+        *,
+        now_ms: int,
+        frame_height: int,
     ) -> tuple[list[str], list[Person3D]]:
         events: list[str] = []
-        current_ids = {p.person_id for p in valid_people}
-        entered_ids = current_ids - self._known_people
-        left_ids = self._known_people - current_ids
+        att = calibration.attention
+        current_by_id = {p.person_id: p for p in valid_people}
+        current_ids = set(current_by_id.keys())
+
+        # Update last-seen timestamps for already-known people
+        for pid in current_ids & self._known_people:
+            self._person_last_seen_ms[pid] = now_ms
+
+        # Confirm new entries: immediate for near-field / prominent people; multi-frame confirm for tiny far heads
         newcomers: list[Person3D] = []
-        for pid in sorted(entered_ids):
-            events.append(f"person_entered:{pid}")
-            p = next((item for item in valid_people if item.person_id == pid), None)
-            if p is not None and (p.distance_m is None or p.distance_m <= calibration.stereo.engaged_zone_m):
-                newcomers.append(p)
-        for pid in sorted(left_ids):
+        new_candidates = current_ids - self._known_people
+        for pid in list(self._pending_entry_streak.keys()):
+            if pid not in new_candidates:
+                del self._pending_entry_streak[pid]
+        for pid in sorted(new_candidates):
+            p = current_by_id[pid]
+            is_near = p.distance_m is not None and p.distance_m <= calibration.stereo.engaged_zone_m
+            is_prominent = (
+                p.body_box is not None
+                and frame_height > 0
+                and p.body_box.height >= frame_height * att.near_entry_min_box_height_ratio
+            )
+            needed = 1 if (is_near or is_prominent) else att.far_entry_confirm_frames
+            streak = self._pending_entry_streak.get(pid, 0) + 1
+            if streak >= needed:
+                self._pending_entry_streak.pop(pid, None)
+                self._known_people.add(pid)
+                self._person_last_seen_ms[pid] = now_ms
+                events.append(f"person_entered:{pid}")
+                if p.distance_m is None or p.distance_m <= calibration.stereo.engaged_zone_m:
+                    newcomers.append(p)
+            else:
+                self._pending_entry_streak[pid] = streak
+
+        # Grace TTL before emitting person_left (eliminates 1-2 frame occlusion entered/left storms)
+        departed: list[str] = []
+        for pid in sorted(self._known_people - current_ids):
+            last_seen = self._person_last_seen_ms.get(pid, now_ms)
+            if now_ms < last_seen:
+                self._person_last_seen_ms[pid] = now_ms
+                continue
+            if (now_ms - last_seen) >= att.person_left_grace_ms:
+                departed.append(pid)
+        for pid in departed:
+            self._known_people.discard(pid)
+            self._person_last_seen_ms.pop(pid, None)
+            self._hand_raised_streak.pop(pid, None)
+            self._hand_raised_active.discard(pid)
+            self._passing_streak.pop(pid, None)
+            self._passing_active.discard(pid)
             events.append(f"person_left:{pid}")
-        self._known_people = current_ids
+
+        # Rising-edge debounced hand_raised & person_passing + cooldown
+        for pid in list(self._hand_raised_streak.keys()):
+            if pid not in current_ids:
+                self._hand_raised_streak.pop(pid, None)
+                self._hand_raised_active.discard(pid)
+        for pid in list(self._passing_streak.keys()):
+            if pid not in current_ids:
+                self._passing_streak.pop(pid, None)
+                self._passing_active.discard(pid)
 
         for p in valid_people:
             if p.is_waving:
                 events.append(f"person_waving:{p.person_id}")
+                self._hand_raised_streak[p.person_id] = 0
+                self._hand_raised_active.discard(p.person_id)
             elif "hand_raised" in p.gestures:
-                events.append(f"hand_raised:{p.person_id}")
+                streak = self._hand_raised_streak.get(p.person_id, 0) + 1
+                self._hand_raised_streak[p.person_id] = streak
+                if streak >= att.hand_raised_confirm_frames and p.person_id not in self._hand_raised_active:
+                    self._hand_raised_active.add(p.person_id)
+                    last_hr = self._last_hand_raised_ms.get(p.person_id, -10**9)
+                    if (now_ms - last_hr) >= att.hand_raised_cooldown_ms:
+                        self._last_hand_raised_ms[p.person_id] = now_ms
+                        events.append(f"hand_raised:{p.person_id}")
+            else:
+                self._hand_raised_streak[p.person_id] = 0
+                self._hand_raised_active.discard(p.person_id)
+
+            if p.motion_state in ("moving_left", "moving_right") and (
+                p.body_box is None or p.body_box.height >= 120.0
+            ):
+                p_streak = self._passing_streak.get(p.person_id, 0) + 1
+                self._passing_streak[p.person_id] = p_streak
+                if p_streak >= att.passing_confirm_frames and p.person_id not in self._passing_active:
+                    self._passing_active.add(p.person_id)
+                    last_pass = self._last_passing_ms.get(p.person_id, -10**9)
+                    if (now_ms - last_pass) >= att.passing_cooldown_ms:
+                        self._last_passing_ms[p.person_id] = now_ms
+                        events.append(f"person_passing:{p.person_id}:{p.motion_state}")
+            else:
+                self._passing_streak[p.person_id] = 0
+                self._passing_active.discard(p.person_id)
+
             if p.expression_changed:
                 hint = (p.facial_cue.cue_hint if p.facial_cue else None) or "shift"
                 events.append(f"expression_changed:{p.person_id}:{hint}")
@@ -254,7 +342,13 @@ class MultiPersonAttentionEngine:
                 self._speaker_id = best_p.person_id
                 self._speaker_hold_until_ms = now_ms + att.speaker_post_dwell_ms
 
-        events, newcomers = self._detect_events(valid_people, active_speaker, calibration)
+        events, newcomers = self._detect_events(
+            valid_people,
+            active_speaker,
+            calibration,
+            now_ms=now_ms,
+            frame_height=snapshot.frame.height,
+        )
 
         # --- 6-State Social Attention Arbitration ---
         chosen: Person3D | None = None

@@ -133,10 +133,23 @@ class LipActivityTracker:
         person_id: str,
         keypoints: Keypoints133 | None,
         thresholds: WholeBodyThresholds,
+        *,
+        head_pose: HeadPose | None = None,
+        face_box: Box | None = None,
     ) -> LipActivity | None:
         mar = compute_mouth_aspect_ratio(keypoints)
         if mar is None:
             return None
+        # Suppress low-resolution / extreme-profile mouth landmark jitter false positives
+        if keypoints is not None:
+            inner = keypoints.face68[60:68]
+            mouth_w_px = float(np.linalg.norm(inner[4, :2] - inner[0, :2]))
+            if mouth_w_px < thresholds.lip_min_mouth_width_px:
+                return LipActivity(mouth_aspect_ratio=round(mar, 4), mar_variance=0.0, is_speaking=False, score=0.0)
+        if face_box is not None and face_box.is_valid() and face_box.height < thresholds.lip_min_face_height_px:
+            return LipActivity(mouth_aspect_ratio=round(mar, 4), mar_variance=0.0, is_speaking=False, score=0.0)
+        if head_pose is not None and abs(head_pose.yaw_deg) > thresholds.lip_max_yaw_deg:
+            return LipActivity(mouth_aspect_ratio=round(mar, 4), mar_variance=0.0, is_speaking=False, score=0.0)
         hist = self._history.setdefault(person_id, deque(maxlen=max(3, thresholds.lip_window_frames)))
         hist.append(mar)
         if len(hist) < 3:
@@ -189,6 +202,8 @@ class WaveActivityTracker:
     ) -> WaveActivity:
         if keypoints is None or body_box is None or not body_box.is_valid():
             return WaveActivity(False, None, 0, 0.0, 0.0)
+        if body_box.height < thresholds.wave_min_box_height_px:
+            return WaveActivity(False, None, 0, 0.0, 0.0)
 
         body = keypoints.body
         # Shoulder width provides a distance-invariant spatial scale
@@ -217,7 +232,7 @@ class WaveActivityTracker:
                 hist = deque(hist, maxlen=win)
                 hands_hist[hand_name] = hist
             wx, wy, wc = float(body[wrist_idx, 0]), float(body[wrist_idx, 1]), float(body[wrist_idx, 2])
-            if wc < 0.35:
+            if wc < thresholds.wave_min_wrist_conf:
                 continue
             # Elevated above shoulder line (or chest-high when palm is open)
             elev_limit = shoulder_y + (body_box.height * 0.08 if open_palm else 0.0)
@@ -290,18 +305,22 @@ class FacialCueTracker:
         person_id: str,
         keypoints: Keypoints133 | None,
         thresholds: WholeBodyThresholds,
+        *,
+        head_pose: HeadPose | None = None,
     ) -> FacialCueActivity | None:
         if keypoints is None:
+            return None
+        if head_pose is not None and abs(head_pose.yaw_deg) > thresholds.expr_max_yaw_deg:
             return None
         f68 = keypoints.face68
         if f68.shape != (68, 3):
             return None
         needed = (19, 24, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51, 54, 57)
-        if float(np.min(f68[list(needed), 2])) < 0.3:
+        if float(np.min(f68[list(needed), 2])) < 0.35:
             return None
 
         inter_eye = float(np.linalg.norm(f68[45, :2] - f68[36, :2]))
-        if inter_eye < 4.0:
+        if inter_eye < max(4.0, thresholds.expr_min_inter_eye_px):
             return None
 
         # Smile ratio: mouth width + upward lift of mouth corners relative to mouth vertical center
@@ -419,12 +438,22 @@ def extract_hand_gestures(
                 gestures.append(item)
         best_ratio = max(best_ratio, r)
 
-    # Waving cue: wrist raised above shoulder line
+    # Raised-hand cue: require clear non-occluded body size, high confidence, and wrist well above shoulder
     body = keypoints.body
-    if body[5, 2] > 0.4 and body[6, 2] > 0.4:
+    min_c = thresholds.hand_raised_min_conf
+    if (
+        body_box.height >= thresholds.hand_raised_min_box_height_px
+        and body[5, 2] >= min_c
+        and body[6, 2] >= min_c
+    ):
         shoulder_y = min(float(body[5, 1]), float(body[6, 1]))
-        for wrist_idx in (9, 10):
-            if body[wrist_idx, 2] > 0.4 and float(body[wrist_idx, 1]) < shoulder_y - body_box.height * 0.05:
+        for wrist_idx, elbow_idx in ((9, 7), (10, 8)):
+            if body[wrist_idx, 2] < min_c:
+                continue
+            wy = float(body[wrist_idx, 1])
+            elbow_ok = float(body[elbow_idx, 2]) >= 0.35
+            clearly_high = wy < shoulder_y - body_box.height * 0.16
+            if (elbow_ok and wy < shoulder_y - body_box.height * 0.10) or clearly_high:
                 if "hand_raised" not in gestures:
                     gestures.append("hand_raised")
     return gestures, best_ratio

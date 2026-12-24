@@ -344,3 +344,316 @@ def test_video_replay_backtest_end_to_end_landscape_and_portrait(tmp_path: Path)
     assert (rep_p["video"]["processed_width"], rep_p["video"]["processed_height"]) == (720, 1280)
     assert rep_p["video"]["frames_processed"] == 4
     assert rep_p["perception_summary"]["depth_source_counts"].get("mono_prior", 0) > 0
+
+
+def test_p0_p2_bind_names_preserves_unnamed_subjects_and_dedups() -> None:
+    from vision_v3.semantic.marks import Mark, bind_names
+
+    marks = [
+        Mark(number=1, person_id="person_1", name=None, box=Box(10, 10, 100, 200), side="画面左边"),
+        Mark(number=2, person_id="person_2", name=None, box=Box(200, 10, 300, 200), side="画面中间"),
+    ]
+    out, used = bind_names("办公室内，【1】和【2】正在办公桌前工作，【1】看了看屏幕，【9】不存在。", marks)
+    assert out == "办公室内，P1和P2正在办公桌前工作，看了看屏幕，不存在。"
+    assert used == set()
+
+    out_dedup, _ = bind_names("P1【1】在看书，【2】也在看。", marks)
+    assert out_dedup == "P1在看书，P2也在看。"
+
+
+def test_p0_p2_hand_raised_debounce_and_person_left_grace_hysteresis() -> None:
+    from vision_v3.attention.engine import MultiPersonAttentionEngine
+    from vision_v3.config import HostCalibrationConfig, RobotProfile, WholeBodyThresholds
+    from vision_v3.core.types import WorldSnapshot
+    from vision_v3.inference.backends import _synthetic_keypoints_for_box
+    from vision_v3.perception.wholebody_geometry import extract_hand_gestures
+    from vision_v3.semantic.trigger import SemanticTriggerPolicy
+
+    wthr = WholeBodyThresholds()
+    # Tiny occluded desk box (<90px height) must NOT emit hand_raised
+    tiny_box = Box(400, 180, 445, 250)  # height = 70 < 90
+    tiny_kpts = _synthetic_keypoints_for_box(tiny_box, right_wrist_raised=True)
+    g_tiny, _ = extract_hand_gestures(tiny_kpts, tiny_box, wthr)
+    assert "hand_raised" not in g_tiny
+
+    # Clear person box emits hand_raised in gesture list
+    clear_box = Box(200, 80, 420, 440)  # height = 360
+    clear_kpts = _synthetic_keypoints_for_box(clear_box, right_wrist_raised=True)
+    # Place wrist clearly above shoulder (>12% of box height) with elbow visible
+    clear_kpts.points[8] = [390.0, 220.0, 0.85]
+    clear_kpts.points[10] = [395.0, float(clear_kpts.points[6, 1]) - 60.0, 0.85]
+    g_clear, _ = extract_hand_gestures(clear_kpts, clear_box, wthr)
+    assert "hand_raised" in g_clear
+
+    # AttentionEngine: rising-edge confirm (3 frames) + cooldown + person_left grace TTL + far entry confirm
+    cal = HostCalibrationConfig()
+    eng = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    def _p(pid: str, box: Box, *, gestures: list[str] | None = None) -> Person3D:
+        return Person3D(
+            person_id=pid,
+            body_track_id=int(pid.split("_")[-1]),
+            body_box=box,
+            confidence=0.92,
+            gestures=list(gestures or []),
+        )
+
+    # Far tiny person (height 80 / 720 = 11% < 22%): needs 3 frames to confirm entry
+    far_box = Box(500, 180, 560, 260)
+    d1 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 1, 1000, 1005, img), people=[_p("person_1", clear_box, gestures=["hand_raised"]), _p("person_2", far_box)]), calibration=cal)
+    assert "person_entered:person_1" in d1.events
+    assert "person_entered:person_2" not in d1.events
+    assert "hand_raised:person_1" not in d1.events  # streak 1/3
+
+    d2 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 2, 1100, 1105, img), people=[_p("person_1", clear_box, gestures=["hand_raised"]), _p("person_2", far_box)]), calibration=cal)
+    assert "person_entered:person_2" not in d2.events  # streak 2/3
+    assert "hand_raised:person_1" not in d2.events  # streak 2/3
+
+    d3 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 3, 1200, 1205, img), people=[_p("person_1", clear_box, gestures=["hand_raised"]), _p("person_2", far_box)]), calibration=cal)
+    assert "person_entered:person_2" in d3.events  # streak 3/3 confirmed!
+    assert "hand_raised:person_1" in d3.events  # rising edge confirmed!
+
+    # Frame 4: hand stays raised -> MUST NOT emit hand_raised again!
+    d4 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 4, 1300, 1305, img), people=[_p("person_1", clear_box, gestures=["hand_raised"]), _p("person_2", far_box)]), calibration=cal)
+    assert "hand_raised:person_1" not in d4.events
+
+    # Brief disappearance of person_2 for 400ms (< 1000ms grace) -> NO person_left and NO re-entry storm!
+    d5 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 5, 1600, 1605, img), people=[_p("person_1", clear_box)]), calibration=cal)
+    assert "person_left:person_2" not in d5.events
+    d6 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 6, 1700, 1705, img), people=[_p("person_1", clear_box), _p("person_2", far_box)]), calibration=cal)
+    assert "person_entered:person_2" not in d6.events
+
+    # Gone for >= 1000ms -> emits person_left cleanly once
+    d7 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 7, 2800, 2805, img), people=[_p("person_1", clear_box)]), calibration=cal)
+    assert "person_left:person_2" in d7.events
+
+    # SemanticTriggerPolicy enforces dedicated hand_raised_vlm_cooldown_ms
+    pol = SemanticTriggerPolicy()
+    s_snap1 = WorldSnapshot("robot_a", StereoFrame("robot_a", 10, 5000, 5005, img), people=[_p("person_1", clear_box)])
+    assert pol.evaluate_frame(s_snap1, ["hand_raised:person_1"], thresholds=cal.semantic_trigger).should_run is True
+    s_snap2 = WorldSnapshot("robot_a", StereoFrame("robot_a", 11, 7000, 7005, img), people=[_p("person_1", clear_box)])
+    assert pol.evaluate_frame(s_snap2, ["hand_raised:person_1"], thresholds=cal.semantic_trigger).should_run is False
+
+
+def test_p0_p2_mono_profile_distance_lip_gate_and_unidentified_face_reid_throttle(tmp_path: Path) -> None:
+    from vision_v3.config import (
+        FaceReIDPoolConfig,
+        GalleryConfig,
+        GpuPoolConfig,
+        HostCalibrationConfig,
+        LiveCalibrationStore,
+        SemanticVlmConfig,
+        ServerConfig,
+        ServiceConfig,
+        WholeBodyThresholds,
+    )
+    from vision_v3.core.types import FaceObservation
+    from vision_v3.inference.backends import _synthetic_keypoints_for_box
+    from vision_v3.perception.wholebody_geometry import LipActivityTracker
+    from vision_v3.session.manager import SessionManager
+
+    profile = StereoCameraProfile()
+    thr = MonocularThresholds()
+
+    # 1. Profile person (yaw=55 deg): narrow face width but normal height -> vertical face height keeps distance accurate (~2.0-3.2m, not 5.5m)
+    kpts_prof = _make_keypoints(cx=640.0, top_y=180.0, scale=0.45)
+    # Foreshorten eyes & shoulders by 0.5x to simulate 60-deg side profile
+    kpts_prof.points[23 + 36, 0] = 630.0
+    kpts_prof.points[23 + 45, 0] = 650.0
+    kpts_prof.points[5, 0] = 600.0
+    kpts_prof.points[6, 0] = 680.0
+    prof_p = Person3D(
+        person_id="p_prof",
+        body_track_id=None,
+        body_box=Box(560, 170, 710, 440),
+        confidence=0.9,
+        keypoints=kpts_prof,
+        face=FaceObservation(Box(622, 180, 658, 252), 0.9),  # narrow width=36, height=72 -> fy*0.18/72 = 2.4m
+        head_pose=HeadPose(yaw_deg=55.0, pitch_deg=0.0, roll_deg=0.0, facing_robot=False, confidence=0.9),
+    )
+    z_prof = estimate_person_distance_mono(prof_p, profile, frame_width=1280, frame_height=720, thresholds=thr)
+    assert z_prof is not None and 1.8 <= z_prof <= 3.0
+
+    # 2. Occluded person with no keypoints/face still gets conservative Cue 5 body_box fallback instead of None
+    occ_p = Person3D(
+        person_id="p_occ",
+        body_track_id=None,
+        body_box=Box(500, 180, 610, 340),
+        confidence=0.85,
+        keypoints=None,
+        face=None,
+    )
+    z_occ = estimate_person_distance_mono(occ_p, profile, frame_width=1280, frame_height=720, thresholds=thr)
+    assert z_occ is not None and 2.5 <= z_occ <= 4.5
+
+    # 3. LipActivityTracker suppresses tiny far mouths & extreme profile yaw
+    lip = LipActivityTracker()
+    wthr = WholeBodyThresholds()
+    big_box = Box(180, 60, 460, 460)
+    profile_pose = HeadPose(yaw_deg=60.0, pitch_deg=0.0, roll_deg=0.0, facing_robot=False, confidence=0.9)
+    for step in range(6):
+        opening = 0.04 if step % 2 == 0 else 0.28
+        res = lip.update("p_side", _synthetic_keypoints_for_box(big_box, mouth_open_ratio=opening), wthr, head_pose=profile_pose)
+    assert res is not None and res.is_speaking is False
+
+    # 4. Unidentified FaceReID throttling skips frames inside unidentified_refresh_ms when gallery has no match
+    srv = ServerConfig(
+        service=ServiceConfig(clock_log_path=None),
+        gpu_pool=GpuPoolConfig(face_reid=FaceReIDPoolConfig(identified_refresh_ms=1000, unidentified_refresh_ms=250)),
+        semantic_vlm=SemanticVlmConfig(provider="fake"),
+        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+    )
+    mgr = SessionManager(srv, calibration_store=LiveCalibrationStore())
+    try:
+        sess = mgr.get_or_create("r_anon")
+        img = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+        async def _run() -> None:
+            # Frame 1 (t=1000): runs FaceReID -> unknown (empty gallery)
+            await sess.process_frame(StereoFrame("r_anon", 1, 1000, 1005, img, img))
+            # Frames 2..4 (t=1066, 1133, 1200): within 250ms -> SKIPPED!
+            for fid, ts in ((2, 1066), (3, 1133), (4, 1200)):
+                await sess.process_frame(StereoFrame("r_anon", fid, ts, ts + 5, img, img))
+            # Frame 5 (t=1260): >= 250ms -> refreshes FaceReID!
+            await sess.process_frame(StereoFrame("r_anon", 5, 1260, 1265, img, img))
+            st = sess.state_snapshot()
+            assert st["face_reid_runs"] == 2
+            assert st["face_reid_skips"] == 3
+
+        asyncio.run(_run())
+    finally:
+        asyncio.run(mgr.aclose())
+
+
+def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path: Path) -> None:
+    from benchmarks.replay_video import _render_markdown_report
+
+    root = Path(__file__).resolve().parents[1]
+    video_15 = tmp_path / "sample_15fps.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    vw = cv2.VideoWriter(str(video_15), fourcc, 15.0, (640, 360))
+    assert vw.isOpened()
+    for i in range(30):  # 2.0s @ 15 FPS
+        vw.write(np.full((360, 640, 3), 50 + (i % 20) * 3, dtype=np.uint8))
+    vw.release()
+
+    base_srv = json.loads((root / "config" / "server.json").read_text(encoding="utf-8"))
+    base_srv["gpu_pool"]["stereo_depth"]["backend"] = "disabled"
+    base_srv["semantic_vlm"]["provider"] = "fake"
+    base_srv["semantic_vlm"]["async_frame_semantic"] = True
+    cfg_path = tmp_path / "server.async_mono.json"
+    cfg_path.write_text(json.dumps(base_srv, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1. Exact --sample-fps 12 on 15 FPS video (30 frames -> 24 frames, NOT 30!) + --async-semantic trailing flush!
+    rep = asyncio.run(
+        run_video_replay(
+            video_15,
+            server_config_path=cfg_path,
+            calibration_path=root / "config" / "calibration.json",
+            robots_path=root / "config" / "robots.example.json",
+            sample_fps=12.0,
+            output_dir=tmp_path / "out_12fps",
+            annotate=False,
+            sync_semantic=False,  # exercises --async-semantic tuple unpack!
+        )
+    )
+    assert rep["video"]["sample_fps"] == 12.0
+    assert rep["video"]["frames_processed"] == 24
+
+    # 2. Markdown timeline preserves ALL VLM rows even when non-VLM events exceed 120 rows
+    fake_tl = [
+        {
+            "t_s": i * 0.1,
+            "t_str": f"00:{i*0.1:04.1f}",
+            "frame_id": i + 1,
+            "trigger": "event",
+            "events": ["gaze_change"],
+            "gaze_mode": "ambient",
+            "gaze_target": "person_1",
+            "distance_m": 1.5,
+            "semantic_answer": "",
+            "scene_summary": "",
+            "emotion": None,
+            "person_emotions": {},
+            "vlm_ms": 0.0,
+        }
+        for i in range(200)
+    ]
+    fake_tl.append(
+        {
+            "t_s": 25.0,
+            "t_str": "00:25.0",
+            "frame_id": 300,
+            "trigger": "scene_change",
+            "events": ["person_waving:person_1"],
+            "gaze_mode": "wave",
+            "gaze_target": "person_1",
+            "distance_m": 1.4,
+            "semantic_answer": "尾段关键VLM输出必须保留",
+            "scene_summary": "",
+            "emotion": "happy",
+            "person_emotions": {"person_1": "happy"},
+            "vlm_ms": 510.0,
+        }
+    )
+    rep["timeline"] = fake_tl
+    md = _render_markdown_report(rep)
+    assert "尾段关键VLM输出必须保留" in md
+    assert "完整保留全部 VLM 语义行" in md
+    assert "开心" in md
+
+
+def test_passing_motion_vlm_mark_translation_and_emotion_visibility_guard() -> None:
+    from vision_v3.attention.engine import MultiPersonAttentionEngine
+    from vision_v3.config import HostCalibrationConfig, RobotProfile, SemanticVlmConfig
+    from vision_v3.core.types import WorldSnapshot
+    from vision_v3.semantic.service import EMOTION_ZH, UnifiedSemanticService, emotion_to_zh
+    from vision_v3.semantic.vlm_client import FakeVlmClient
+
+    # 1. All 7 canonical emotions map cleanly to Chinese labels
+    assert len(EMOTION_ZH) == 7
+    assert emotion_to_zh("neutral") == "平静"
+    assert emotion_to_zh("happy") == "开心"
+    assert emotion_to_zh("curious") == "好奇"
+
+    # 2. Rapidly walking person triggers motion_state='moving_left' + person_passing event
+    cal = HostCalibrationConfig()
+    fusion = PersonFaceReIDFusion()
+    eng = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    passing_events: list[str] = []
+    last_snap: WorldSnapshot | None = None
+    last_att = None
+    for idx, x1 in enumerate([900.0, 860.0, 815.0, 770.0, 725.0]):
+        p_sit = Person3D(person_id="person_1", body_track_id=1, body_box=Box(300, 170, 410, 310), confidence=0.92)
+        p_walk = Person3D(person_id="person_7", body_track_id=7, body_box=Box(x1, 200, x1 + 95, 420), confidence=0.92)
+        people = fusion.update(
+            people=[p_sit, p_walk],
+            faces=[],
+            now_ms=2000 + idx * 100,
+            thresholds=cal.identity,
+            matcher=lambda _e: (None, 0.0, 0.0),
+            face_reid_skipped=True,
+        )
+        snap = WorldSnapshot("robot_a", StereoFrame("robot_a", idx + 1, 2000 + idx * 100, 2005 + idx * 100, img), people=people)
+        att = eng.step(snap, calibration=cal)
+        passing_events.extend(e for e in att.events if e.startswith("person_passing:"))
+        last_snap, last_att = snap, att
+
+    assert any(e == "person_passing:person_7:moving_left" for e in passing_events)
+    assert last_snap is not None and last_att is not None
+
+    # 3. VLM prompt translates internal 'person_7' -> 'P2' + motion text, and visibility guard clamps
+    # hallucinated non-neutral emotion back to 'neutral' when nobody has a clearly visible face!
+    fake_vlm = FakeVlmClient()
+    svc = UnifiedSemanticService(SemanticVlmConfig(provider="fake"), client=fake_vlm)
+    last_att.events = ["person_passing:person_7:moving_left"]
+    fb = asyncio.run(svc.analyze(last_snap, last_att, trigger="scene_change", calibration=cal))
+    assert "person_7" not in fake_vlm.last_user_prompt
+    assert "P2正向左快速走过" in fake_vlm.last_user_prompt
+    assert "正在向左快速走动" in fake_vlm.last_user_prompt
+    assert "面部看不清" in fake_vlm.last_user_prompt
+    # FakeVlmClient returns 'happy', but neither person has a clear observable face -> clamped to 'neutral'!
+    assert fb.emotion == "neutral"
+    assert all(v == "neutral" for v in fb.person_emotions.values())
