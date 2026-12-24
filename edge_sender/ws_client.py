@@ -498,6 +498,8 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         "sample_gaze": all_stats[0].last_gaze if all_stats else None,
         "sample_feedback": next((st.last_feedback for st in all_stats if st.last_feedback), None),
     }
+    if summary["frames_sent_total"] and not summary["gaze_received_total"]:
+        summary["note"] = "no positions received: is attention.send_gaze_target switched on in the calibration?"
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
 

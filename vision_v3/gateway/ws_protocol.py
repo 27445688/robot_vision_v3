@@ -8,8 +8,9 @@ Supports high-frequency (15-30 Hz) embedded uplink and real-time cloud downlink:
   - Text JSON uplink messages (keyed by ``"type"``):
       ``telemetry``, ``frame`` (Base64 fallback), ``asr``, ``directive``, ``ping``.
   - Real-time serialized downlink pushes:
-      ``gaze_target`` (fast layer, 15-30 Hz), ``vision_feedback`` (instant async Qwen4 push
-      on scene_change/wave/expression/ASR without waiting for the next frame),
+      ``gaze_target`` (fast layer, 15-30 Hz, only while ``attention.send_gaze_target`` is on),
+      ``vision_feedback`` (instant async Qwen4 push on scene_change/wave/expression/ASR without
+      waiting for the next frame),
       ``directive_result``, ``pong``, ``error``.
   - Latest-frame-wins 1-slot mailbox prevents frame queue buildup under network/GPU jitter.
 """
@@ -224,6 +225,8 @@ async def handle_robot_websocket(
         await push_feedback(snapshot, fb, source=source)
 
     async def on_external_gaze(snapshot: WorldSnapshot, attention: AttentionDecision, source: str) -> None:
+        if not session.sends_positions:
+            return
         # Frames this connection sent are answered by frame_worker; all others are pushed from here
         if source == "frame" and snapshot.frame is not own_frame:
             latest_result_slot["item"] = (snapshot, attention)
@@ -312,6 +315,12 @@ async def handle_robot_websocket(
                     step = await session.process_frame(frame)
                 except Exception as exc:
                     await push_error("frame_process_error", str(exc))
+                    continue
+
+                if not session.sends_positions:
+                    if step.feedback is not None:
+                        seen = session.frame_ring.get_by_frame_id(step.feedback.frame_id) or step.snapshot
+                        await push_feedback(seen, step.feedback, source="async_frame")
                     continue
 
                 compat = dict(step.compat_v2)
@@ -525,7 +534,7 @@ def _compact_gaze_summary(
         "robot_id": robot_id,
         "frame_id": snapshot.frame.frame_id,
         "source": source,
-        "gaze_target": attention.command.model_dump(exclude={"people"}),
+        "gaze_target": attention.command.without_positions(),
         "people_count": len(people_summary),
         "people": people_summary,
         "events": list(attention.events),

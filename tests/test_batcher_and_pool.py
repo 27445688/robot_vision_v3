@@ -83,6 +83,7 @@ def test_shared_gpu_pool_runs_detpose_and_stereo_in_parallel_threads() -> None:
 
 def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcomer(tmp_path) -> None:
     from vision_v3.config import (
+        AttentionThresholds,
         FaceReIDPoolConfig,
         GalleryConfig,
         HostCalibrationConfig,
@@ -116,7 +117,10 @@ def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcom
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
     cal = LiveCalibrationStore(
-        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=2, face_vote_window=3))
+        HostCalibrationConfig(
+            attention=AttentionThresholds(send_gaze_target=True),
+            identity=IdentityThresholds(face_min_votes=2, face_vote_window=3),
+        )
     )
     pool = SharedGpuInferencePool(srv.gpu_pool, det_pose_backend=ScriptedDetBackend())
     mgr = SessionManager(srv, calibration_store=cal, gpu_pool=pool)

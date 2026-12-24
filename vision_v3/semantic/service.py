@@ -82,9 +82,7 @@ SYSTEM_PROMPT_V3 = (
 )
 
 
-def summarize_person(
-    snapshot: WorldSnapshot, person: Person3D, *, is_gaze_target: bool, label: str | None = None
-) -> PersonSummary3D:
+def summarize_person(person: Person3D, *, is_gaze_target: bool, label: str | None = None) -> PersonSummary3D:
     return PersonSummary3D(
         person_id=person.person_id,
         name=person.name if person.identity_state == "identified" else None,
@@ -92,8 +90,6 @@ def summarize_person(
         identity_state=person.identity_state,  # type: ignore[arg-type]
         distance_m=None if person.distance_m is None else round(person.distance_m, 3),
         depth_source=person.depth_source,  # type: ignore[arg-type]
-        face_box=snapshot.pixel_box(person.face_box),  # type: ignore[arg-type]
-        body_box=snapshot.pixel_box(person.body_box),  # type: ignore[arg-type]
         facing_robot=person.facing_robot,
         lip_speaking=person.lip_speaking,
         is_waving=person.is_waving,
@@ -364,14 +360,11 @@ class UnifiedSemanticService:
             scene_summary = _perception_fallback_summary(snapshot, labels)
 
         people_summary = [
-            summarize_person(
-                snapshot, p, is_gaze_target=(p.person_id == gaze_id), label=labels.get(p.person_id)
-            )
+            summarize_person(p, is_gaze_target=(p.person_id == gaze_id), label=labels.get(p.person_id))
             for p in snapshot.people
         ]
         speaker_summary = (
             summarize_person(
-                snapshot,
                 active_speaker,
                 is_gaze_target=(active_speaker.person_id == gaze_id),
                 label=labels.get(active_speaker.person_id),

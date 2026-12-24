@@ -23,6 +23,7 @@ from edge_sender.ws_client import (
     pack_stereo_packet_to_ws_binary,
 )
 from vision_v3.config import (
+    AttentionThresholds,
     GalleryConfig,
     HostCalibrationConfig,
     IdentityThresholds,
@@ -101,7 +102,10 @@ def _make_test_app(tmp_path: Path, *, async_semantic: bool = True):
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
     cal = LiveCalibrationStore(
-        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=1, face_vote_window=2))
+        HostCalibrationConfig(
+            attention=AttentionThresholds(send_gaze_target=True),
+            identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
+        )
     )
     mgr = SessionManager(srv, calibration_store=cal)
     return create_app(mgr), mgr
@@ -593,7 +597,10 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
     cal = LiveCalibrationStore(
-        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=1, face_vote_window=2))
+        HostCalibrationConfig(
+            attention=AttentionThresholds(send_gaze_target=True),
+            identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
+        )
     )
     sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=80.0))
     mgr = SessionManager(srv, calibration_store=cal, semantic_service=sem)

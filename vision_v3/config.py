@@ -191,6 +191,9 @@ class AttentionWeights(StrictModel):
 
 
 class AttentionThresholds(StrictModel):
+    # Whether the robot is told whom to follow and where they are. While off, V3 still works out whom
+    # the robot is talking with, because descriptions and emotions depend on it.
+    send_gaze_target: bool = False
     doa_cone_deg: float = Field(default=22.0, gt=1.0, le=90.0)
     doa_fresh_ms: int = Field(default=1500, ge=100)
     speaker_post_dwell_ms: int = Field(default=3000, ge=0)

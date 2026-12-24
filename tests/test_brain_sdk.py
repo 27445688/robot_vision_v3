@@ -13,6 +13,7 @@ import numpy as np
 from brain_sdk import BrainVisionWsClient
 from edge_sender.stereo_sxs import build_stereo_packet
 from vision_v3.config import (
+    AttentionThresholds,
     GalleryConfig,
     HostCalibrationConfig,
     IdentityThresholds,
@@ -75,7 +76,10 @@ def _make_test_app(tmp_path: Path, *, async_semantic: bool = True):
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
     cal = LiveCalibrationStore(
-        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=1, face_vote_window=2))
+        HostCalibrationConfig(
+            attention=AttentionThresholds(send_gaze_target=True),
+            identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
+        )
     )
     mgr = SessionManager(srv, calibration_store=cal)
     return create_app(mgr), mgr

@@ -130,6 +130,11 @@ class RobotSession:
     def last_active_mono(self) -> float:
         return self._last_active_mono
 
+    @property
+    def sends_positions(self) -> bool:
+        """Whether the robot is told whom to follow; can be switched while the service is running."""
+        return self.calibration_store.current.attention.send_gaze_target
+
     def update_telemetry(self, telemetry: EmbeddedTelemetry) -> None:
         self._last_active_mono = time.monotonic()
         newest = self.frame_ring.latest()
@@ -563,8 +568,8 @@ class RobotSession:
         )
 
     def compat_payloads(self, snapshot: WorldSnapshot, attention: AttentionDecision) -> dict[str, Any]:
-        """The per-frame v2 messages for this frame."""
-        if self.compat_adapter is None:
+        """The v2 messages with this frame's positions; none while positions are not sent."""
+        if self.compat_adapter is None or not self.sends_positions:
             return {}
         emotion = None
         if self._last_feedback is not None:
@@ -755,7 +760,7 @@ class RobotSession:
             if newest is not None:
                 attention = self.attention.step(newest, calibration=cal, detect_events=False)
                 self._last_attention = attention
-                result["gaze_target"] = attention.command.model_dump()
+                result["gaze_target"] = attention.command.without_positions()
                 await self._broadcast_gaze(newest, attention, "directive")
             return result
 
@@ -804,7 +809,7 @@ class RobotSession:
             "face_reid_runs": self._face_reid_runs,
             "face_reid_skips": self._face_reid_skips,
             "frame_ring": self.frame_ring.stats(),
-            "gaze_target": self._last_attention.command.model_dump() if self._last_attention else None,
+            "gaze_target": self._last_attention.command.without_positions() if self._last_attention else None,
             "latest_feedback": self._last_feedback.model_dump() if self._last_feedback else None,
             "people_count": len(snap.people) if snap else 0,
         }

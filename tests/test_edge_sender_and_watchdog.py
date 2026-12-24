@@ -20,6 +20,7 @@ from edge_sender.stereo_sxs import build_stereo_packet, pack_sxs_stereo
 from edge_sender.uvc_camera import OpenCvUvcSource, StereoCameraStreamer, _parse_cam_index
 from edge_sender.ws_client import EdgeVisionWsClient
 from vision_v3.config import (
+    AttentionThresholds,
     GalleryConfig,
     HostCalibrationConfig,
     IdentityThresholds,
@@ -117,7 +118,10 @@ def _make_manager(tmp_path: Path) -> SessionManager:
         gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
     )
     cal = LiveCalibrationStore(
-        HostCalibrationConfig(identity=IdentityThresholds(face_min_votes=1, face_vote_window=2))
+        HostCalibrationConfig(
+            attention=AttentionThresholds(send_gaze_target=True),
+            identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
+        )
     )
     return SessionManager(srv, calibration_store=cal)
 

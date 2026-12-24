@@ -8,7 +8,7 @@
 
 | 通道 | 地址 | 用途 |
 | :--- | :--- | :--- |
-| 机器人 WebSocket | `/ws/v3/robot/{robot_id}` | 接收人物和人脸坐标；画面不走 LiveKit 时，也在这里上传 |
+| 机器人 WebSocket | `/ws/v3/robot/{robot_id}` | 接收人物和人脸坐标（目前关闭）；画面不走 LiveKit 时，也在这里上传 |
 | 大脑 WebSocket | `/ws/v3/brain/{robot_id}` | 发送语音文本和指令，接收画面描述和情绪 |
 | HTTP | `/api/v3/*` | 调试、管理，或不便使用长连接的场景 |
 
@@ -22,13 +22,15 @@
 
 ## 2. 公共约定
 
-- **坐标**：所有输出的框都是画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，双目时指左目画面。V3 不输出转头角度。
+- **坐标**：画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，双目时指左目画面。坐标只出现在发给机器人的 `gaze_target` 里，发给大脑的消息都不带坐标。V3 不输出转头角度。
 - **上传的角度**：`neck_yaw_deg`、`doa_deg` 以机器人正前方为 0°，**左正右负**；`neck_pitch_deg` **上正下负**。
 - **距离 `distance_m`**：沿相机光轴的深度，单位米。`depth_source` 说明来源：`stereo` 是双目深度，`mono_prior` 是单目按人体尺寸估计，`none` 表示没有距离。
 - **时间**：语音、指令和遥测都按到达 V3 的时刻计时，**各端时钟不需要同步**。请求里的 `ts_ms` 可以省略。
 - **`liveness_ok`**：`false` 表示判定为照片或屏幕。`true` 不等于检测通过，单目模式下始终为 `true`。
 
 ## 3. 机器人通道
+
+**坐标目前不发送。** `calibration.json` 的 `attention.send_gaze_target` 为 `true` 时，才会有下面的 `gaze_target`，打开方法见 [README](../README.md#给机器人发坐标)。
 
 画面由 V3 从 LiveKit 取时，机器人只需连上这个通道接收坐标，不用上传任何东西。
 
@@ -132,7 +134,7 @@
 
 | `action` | 作用 |
 | :--- | :--- |
-| `look_at` | 改为跟踪 `target_person_id` 或 `target_name`，`ttl_ms` 后过期（默认 8000） |
+| `look_at` | 改为跟踪 `target_person_id` 或 `target_name`，`ttl_ms` 后过期（默认 8000）。坐标关闭时，只影响 V3 把谁当作对话对象 |
 | `ask_vision` | 就画面提问，问题放在 `question`。刚转过头时加 `"fresh_frame": true`，只用收到请求之后的新画面 |
 | `release_gaze` / `cancel_directive` | 取消指定的跟踪对象 |
 
@@ -157,7 +159,7 @@
 | `type` | 时机 |
 | :--- | :--- |
 | `vision_feedback` | 每次看图结束，无论由画面、语音还是对方的指令触发 |
-| `gaze_summary` | 跟踪对象、状态、人数或事件变化时立即推送，其余按 `gaze_summary_hz` 推送；内容是跟踪对象加每个人的简要状态 |
+| `gaze_summary` | 跟踪对象、状态、人数或事件变化时立即推送，其余按 `gaze_summary_hz` 推送；内容是跟踪对象加每个人的简要状态，不含坐标 |
 | `session_state` / `directive_result` / `asr_ack` / `pong` / `error` | 对应请求的回复 |
 
 ## 5. 输出报文
@@ -196,6 +198,7 @@
 }
 ```
 
+- 只发给机器人，默认关闭，见[第 3 节](#3-机器人通道)。
 - `target_person_id` 是正在跟踪的人，`face_box` 和 `body_box` 是他在这一帧里的坐标。`people` 列出画面里的所有人。
 - `face_box` 为 `null` 表示这一帧看不到脸，例如背对镜头，此时可以改用 `body_box`。
 - `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，说明为什么跟踪这个人，见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
@@ -226,8 +229,6 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
     "identity_state": "identified",
     "distance_m": 1.253,
     "depth_source": "mono_prior",
-    "face_box": {"x1": 579, "y1": 146, "x2": 701, "y2": 280},
-    "body_box": {"x1": 400, "y1": 100, "x2": 880, "y2": 700},
     "facing_robot": true,
     "lip_speaking": true,
     "is_waving": false,
@@ -303,5 +304,5 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 
 `compat_v2.enabled=true`（默认）时，V3 会同步输出 v2 报文，机器人和大脑可以各自安排迁移时间：
 
-- 每帧的 `gaze_target` 消息在 `compat_v2` 中附带 `vision_people`（`vision.people`，含每个人的 `bbox` 和 `face_bbox`）、`legacy_face` 和 `legacy_gesture`（`vision.perception`）。
+- 打开坐标后，每帧的 `gaze_target` 消息在 `compat_v2` 中附带 `vision_people`（`vision.people`，含每个人的 `bbox` 和 `face_bbox`）、`legacy_face` 和 `legacy_gesture`（`vision.perception`）。
 - 每条 `vision_feedback` 在 `compat_v2` 中附带 `visualllm_v2`，其中 `facts` 会裁剪到 1100 字节以内。

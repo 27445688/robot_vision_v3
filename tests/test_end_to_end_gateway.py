@@ -75,7 +75,9 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         health_vlm_ep = _route_endpoint(app, "/api/v3/health/vlm", "GET")
 
         # 1. Hot-reload calibration threshold without rebuilding GPU engines
-        cal_resp = cal_ep({"identity": {"face_min_votes": 1, "face_vote_window": 2}})
+        cal_resp = cal_ep(
+            {"identity": {"face_min_votes": 1, "face_vote_window": 2}, "attention": {"send_gaze_target": True}}
+        )
         assert cal_resp["version"] == 2
         assert cal_resp["calibration"]["identity"]["face_min_votes"] == 1
 
@@ -104,22 +106,18 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         )
         left = np.full((240, 320, 3), 120, dtype=np.uint8)
         right = np.full((240, 320, 3), 120, dtype=np.uint8)
-        sxs = pack_sxs_stereo(left, right)
-        frame_resp = asyncio.run(
-            frm_ep(
-                FrameIngestRequest(
-                    meta=StereoFrameMeta(
-                        robot_id="robot_a",
-                        frame_id=1,
-                        device_ts_ms=2000,
-                        layout="sxs",
-                        width=640,
-                        height=240,
-                    ),
-                    image_jpeg_b64=_jpeg_b64(sxs),
-                )
-            )
+        frame = FrameIngestRequest(
+            meta=StereoFrameMeta(
+                robot_id="robot_a",
+                frame_id=1,
+                device_ts_ms=2000,
+                layout="sxs",
+                width=640,
+                height=240,
+            ),
+            image_jpeg_b64=_jpeg_b64(pack_sxs_stereo(left, right)),
         )
+        frame_resp = asyncio.run(frm_ep(frame))
         assert frame_resp["gaze_target"]["target_name"] == "王小明"
         assert frame_resp["gaze_target"]["distance_m"] is not None
         assert frame_resp["compat_v2"]["vision_people"]["type"] == "vision.people"
@@ -154,7 +152,12 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         )
         assert dir_resp["ok"] is True and dir_resp["feedback"]["request_id"] == "req_ask_1"
 
-        # 6. Health, VLM readiness probe & 6-stage clock metrics populated
+        # 6. Positions can be switched off again while the service is running
+        cal_ep({"attention": {"send_gaze_target": False}})
+        frame_resp = asyncio.run(frm_ep(frame))
+        assert frame_resp["gaze_target"] is None and "vision_people" not in frame_resp["compat_v2"]
+
+        # 7. Health, VLM readiness probe & 6-stage clock metrics populated
         health = health_ep()
         assert health["status"] == "ok"
         assert health["active_robots"] == 1

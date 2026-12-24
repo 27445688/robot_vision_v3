@@ -67,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
                     "stereo_backend": srv.gpu_pool.stereo_depth.backend,
                     "robots_configured": sorted(reg.robots.keys()),
                     "live_cameras": {rid: p.live_camera.room for rid, p in sorted(reg.robots.items()) if p.live_camera},
+                    "send_gaze_target": cal.attention.send_gaze_target,
                     "attention_doa_cone_deg": cal.attention.doa_cone_deg,
                 },
                 ensure_ascii=False,

@@ -6,6 +6,7 @@ The LiveKit client is an optional dependency, so these tests bring their own sma
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from edge_sender.ws_client import pack_bgr_frame_to_ws_binary
 from test_websocket_gateway import _InMemoryWebSocket
 from vision_v3.config import (
     GalleryConfig,
@@ -26,6 +28,8 @@ from vision_v3.config import (
     ServiceConfig,
     StereoDepthPoolConfig,
 )
+from vision_v3.contracts.messages import StereoFrameMeta
+from vision_v3.core.types import StereoFrame
 from vision_v3.gateway.ws_protocol import handle_brain_websocket, handle_robot_websocket
 from vision_v3.ingest.livekit_camera import LiveCameras, LiveKitCamera
 from vision_v3.semantic.service import UnifiedSemanticService
@@ -269,42 +273,60 @@ def test_missing_livekit_settings_stop_the_service_with_a_clear_message(
         LiveCameras(manager).start()
 
 
+@contextlib.asynccontextmanager
+async def _robot_and_brain(manager: SessionManager):
+    robot, brain = _InMemoryWebSocket(), _InMemoryWebSocket(query_params={"gaze_summary_hz": "30"})
+    channels = [
+        asyncio.create_task(handle_robot_websocket(robot, "annie-a", manager)),  # type: ignore[arg-type]
+        asyncio.create_task(handle_brain_websocket(brain, "annie-a", manager)),  # type: ignore[arg-type]
+    ]
+    cameras = LiveCameras(manager)
+    cameras.start()
+    try:
+        await _until(lambda: robot.accepted and brain.accepted)
+        yield robot, brain, cameras
+    finally:
+        await cameras.aclose()
+        await robot.client_disconnect()
+        await brain.client_disconnect()
+        await asyncio.gather(*channels)
+
+
+async def _receive(ws: _InMemoryWebSocket, kind: str, **expected: Any) -> dict[str, Any]:
+    while True:
+        message = await ws.client_recv_json()
+        if message["type"] == kind and all(message.get(k) == v for k, v in expected.items()):
+            return message
+
+
+def _received_so_far(ws: _InMemoryWebSocket) -> list[dict[str, Any]]:
+    return [ws._out_q.get_nowait() for _ in range(ws._out_q.qsize())]
+
+
 def test_robot_gets_positions_and_brain_gets_answers_for_frames_v3_fetched(
     livekit: _FakeLiveKit, manager: SessionManager
 ) -> None:
-    async def receive(ws: _InMemoryWebSocket, kind: str, **expected: Any) -> dict[str, Any]:
-        while True:
-            message = await ws.client_recv_json()
-            if message["type"] == kind and all(message.get(k) == v for k, v in expected.items()):
-                return message
+    manager.calibration_store.patch({"attention": {"send_gaze_target": True}})
 
     async def run() -> None:
-        robot, brain = _InMemoryWebSocket(), _InMemoryWebSocket(query_params={"gaze_summary_hz": "30"})
-        channels = [
-            asyncio.create_task(handle_robot_websocket(robot, "annie-a", manager)),  # type: ignore[arg-type]
-            asyncio.create_task(handle_brain_websocket(brain, "annie-a", manager)),  # type: ignore[arg-type]
-        ]
-        cameras = LiveCameras(manager)
-        cameras.start()
-        try:
-            await _until(lambda: robot.accepted and brain.accepted)
+        async with _robot_and_brain(manager) as (robot, brain, _cameras):
             livekit.camera.show(RED, size=(640, 480))
 
-            positions = (await receive(robot, "gaze_target"))["gaze_target"]
+            positions = (await _receive(robot, "gaze_target"))["gaze_target"]
             assert positions["target_person_id"] == positions["people"][0]["person_id"]
             assert positions["body_box"] == positions["people"][0]["body_box"] is not None
             assert positions["face_box"] == positions["people"][0]["face_box"] is not None
 
-            summary = await receive(brain, "gaze_summary")
+            summary = await _receive(brain, "gaze_summary")
             assert summary["people_count"] == 1 and summary["people"][0]["label"] == "中间的人"
             assert summary["gaze_target"]["target_person_id"] == positions["target_person_id"]
 
             # Two sentences right after each other: the first is told that nothing will come
             for turn, text in (("turn-1", "你看这个好看吗"), ("turn-2", "那这个呢")):
                 await brain.client_send_json({"type": "asr", "payload": {"utterance_id": turn, "text": text}})
-            replaced = await receive(brain, "asr_ack")
+            replaced = await _receive(brain, "asr_ack")
             assert (replaced["utterance_id"], replaced["triggered"]) == ("turn-1", False)
-            answer = await receive(brain, "vision_feedback", source="asr")
+            answer = await _receive(brain, "vision_feedback", source="asr")
             assert (answer["feedback"]["utterance_id"], answer["feedback"]["status"]) == ("turn-2", "ok")
             assert answer["feedback"]["semantic_answer"] == "杯子是蓝色的"
 
@@ -312,13 +334,83 @@ def test_robot_gets_positions_and_brain_gets_answers_for_frames_v3_fetched(
             await brain.client_send_json({"type": "directive", "payload": asked})
             await asyncio.sleep(0.25)
             livekit.camera.show(RED, size=(640, 480))
-            result = (await receive(brain, "directive_result"))["result"]
+            result = (await _receive(brain, "directive_result"))["result"]
             assert result["ok"] is True and result["request_id"] == "look-1"
             assert result["feedback"]["semantic_answer"] == "杯子是蓝色的"
-        finally:
-            await cameras.aclose()
-            await robot.client_disconnect()
-            await brain.client_disconnect()
-            await asyncio.gather(*channels)
+
+    asyncio.run(run())
+
+
+def test_positions_stay_home_until_switched_on_and_never_go_to_the_brain(
+    livekit: _FakeLiveKit, manager: SessionManager
+) -> None:
+    def coordinates_in(value: Any) -> set[str]:
+        if isinstance(value, list):
+            return set().union(*map(coordinates_in, value))
+        if not isinstance(value, dict):
+            return set()
+        found = {"face_box", "body_box", "bbox", "face_bbox", "frame_width", "frame_height", "frame_size"} & set(value)
+        return found.union(*map(coordinates_in, value.values()))
+
+    async def run() -> None:
+        async with _robot_and_brain(manager) as (robot, brain, cameras):
+
+            async def show(frames: int) -> None:
+                for _ in range(frames):
+                    handled = cameras.status()["annie-a"]["frames"]
+                    await asyncio.sleep(0.02)
+                    livekit.camera.show(RED, size=(640, 480))
+                    await _until(lambda: cameras.status()["annie-a"]["frames"] == handled + 1)
+
+            async def use_the_brain_channel() -> list[dict[str, Any]]:
+                look_at = {"request_id": "look", "action": "look_at", "target_person_id": "person_1"}
+                await brain.client_send_json({"type": "directive", "payload": look_at})
+                await brain.client_send_json({"type": "get_state"})
+                turn = f"turn-{manager.calibration_store.version}"
+                await brain.client_send_json({"type": "asr", "payload": {"utterance_id": turn, "text": "你看这个"}})
+                await show(3)
+                await asyncio.sleep(0.1)
+                return _received_so_far(brain)
+
+            to_brain = await use_the_brain_channel()
+            to_robot = _received_so_far(robot)
+            assert {m["type"] for m in to_robot} == {"vision_feedback"}
+            assert not any(coordinates_in(m) for m in to_robot)
+
+            manager.calibration_store.patch({"attention": {"send_gaze_target": True}})  # without a restart
+            to_brain += await use_the_brain_channel()
+            sent = [m for m in _received_so_far(robot) if m["type"] == "gaze_target"]
+            assert len(sent) >= 3 and all(m["gaze_target"]["face_box"] for m in sent)
+            assert any(m.get("source") == "directive" for m in sent)
+
+            manager.calibration_store.patch({"attention": {"send_gaze_target": False}})
+            await show(3)
+            assert "gaze_target" not in {m["type"] for m in _received_so_far(robot)}
+
+            assert {m["type"] for m in to_brain} >= {"gaze_summary", "vision_feedback", "session_state", "directive_result"}
+            assert not any(coordinates_in(m) for m in to_brain)
+            assert any(m["type"] == "gaze_summary" and m["gaze_target"]["target_person_id"] for m in to_brain)
+
+    asyncio.run(run())
+
+
+def test_robot_that_pushes_its_frames_gets_descriptions_but_no_positions_while_off(manager: SessionManager) -> None:
+    async def run() -> None:
+        rid = "pushes-its-own-frames"
+        session = manager.get_or_create(rid)
+        image = np.full((480, 640, 3), 120, np.uint8)
+        await session.process_frame(StereoFrame(rid, 1, 1000, 1000, image))
+        await _until(lambda: session._pending_async_feedback is not None)  # finished while the robot was offline
+
+        robot = _InMemoryWebSocket()
+        channel = asyncio.create_task(handle_robot_websocket(robot, rid, manager))  # type: ignore[arg-type]
+        meta = StereoFrameMeta(robot_id=rid, frame_id=2, device_ts_ms=1100, width=640, height=480)
+        await robot.client_send_bytes(pack_bgr_frame_to_ws_binary(meta, image))
+        assert (await robot.client_recv_json())["type"] == "vision_feedback"
+        await asyncio.sleep(0.05)
+        assert session.frame_ring.latest().frame.frame_id == 2
+        assert _received_so_far(robot) == []
+        await robot.client_disconnect()
+        await channel
 
     asyncio.run(run())

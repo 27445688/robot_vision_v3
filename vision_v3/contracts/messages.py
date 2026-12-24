@@ -129,6 +129,10 @@ class GazeTargetCommand(WireModel):
     reason: str = ""
     request_id: str | None = None
 
+    def without_positions(self) -> dict[str, Any]:
+        """Whom V3 pays attention to and why, for everybody but the robot itself."""
+        return self.model_dump(exclude={"frame_width", "frame_height", "face_box", "body_box", "people"})
+
 
 # =========================== OUT 2: Vision -> Brain =============================
 
@@ -140,8 +144,6 @@ class PersonSummary3D(WireModel):
     identity_state: Literal["identified", "pending", "unknown", "no_face"] = "unknown"
     distance_m: float | None = None
     depth_source: Literal["stereo", "mono_prior", "none"] = "none"
-    face_box: PixelBox | None = None
-    body_box: PixelBox | None = None
     facing_robot: bool = False
     lip_speaking: bool = False
     is_waving: bool = False

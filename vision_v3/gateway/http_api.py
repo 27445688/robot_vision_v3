@@ -206,7 +206,7 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
         session = mgr.get_or_create(payload.meta.robot_id)
         step = await session.process_frame(frame)
         return {
-            "gaze_target": step.gaze_command.model_dump(),
+            "gaze_target": step.gaze_command.model_dump() if session.sends_positions else None,
             "feedback": step.feedback.model_dump() if step.feedback else None,
             "compat_v2": step.compat_v2,
             "clock": step.clock_record,
