@@ -261,6 +261,7 @@ class RequestOutcome:
     name_bind_ok: bool
     person_emotions_complete: bool
     bound_answer: str
+    bound_summary: str
     raw_text: str
     error: str | None = None
 
@@ -297,9 +298,10 @@ async def _run_one(
         parsed_json = parsed is not None
         all_fields_ok = bool(parsed and all(k in parsed and parsed[k] for k in REQUIRED_FIELDS))
 
-        raw_ans = str((parsed or {}).get("semantic_answer") or "")
-        bound_ans, used_nums = bind_names(raw_ans, marks)
-        name_bind_ok = bool(used_nums and ("（张三）" in bound_ans or "（李四）" in bound_ans))
+        # A direct answer ("浅蓝色的") rarely mentions anybody; the description is where people appear
+        bound_answer, named_in_answer = bind_names(str((parsed or {}).get("semantic_answer") or ""), marks)
+        bound_summary, named_in_summary = bind_names(str((parsed or {}).get("scene_summary") or ""), marks)
+        name_bind_ok = bool(named_in_answer | named_in_summary)
 
         pe = (parsed or {}).get("person_emotions")
         pe_ok = False
@@ -319,7 +321,8 @@ async def _run_one(
             all_fields_ok=all_fields_ok,
             name_bind_ok=name_bind_ok,
             person_emotions_complete=pe_ok,
-            bound_answer=bound_ans,
+            bound_answer=bound_answer,
+            bound_summary=bound_summary,
             raw_text=raw,
         )
     except Exception as exc:
@@ -335,6 +338,7 @@ async def _run_one(
             name_bind_ok=False,
             person_emotions_complete=False,
             bound_answer="",
+            bound_summary="",
             raw_text="",
             error=f"{type(exc).__name__}: {exc}",
         )
@@ -459,6 +463,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         sum(("\n" not in o.raw_text.strip()) for o in ok_items) / max(n, 1), 4
                     ),
                     "avg_output_chars": round(sum(len(o.raw_text.strip()) for o in ok_items) / max(n_ok, 1), 1),
+                    "avg_summary_chars": round(sum(len(o.bound_summary) for o in ok_items) / max(n_ok, 1), 1),
                 },
                 "resources": res_stats,
                 "errors": [o.error for o in outcomes if o.error][:5],
@@ -472,6 +477,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                             "ttft_ms": o.ttft_ms,
                             "latency_ms": o.latency_ms,
                             "bound_answer": o.bound_answer,
+                            "bound_summary": o.bound_summary,
                             "raw_json": o.raw_text,
                         }
                     )
@@ -482,7 +488,8 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 f"VRAM_peak={res_stats['vram_peak_mib']}MiB RAM_peak={res_stats['ram_used_peak_gib']}GiB "
                 f"JSON={summary['quality']['strict_json_rate']*100:.1f}% "
                 f"Bind={summary['quality']['local_name_bind_rate']*100:.1f}% "
-                f"PE={summary['quality']['person_emotions_complete_rate']*100:.1f}%",
+                f"PE={summary['quality']['person_emotions_complete_rate']*100:.1f}% "
+                f"Summary={summary['quality']['avg_summary_chars']:.0f}chars",
                 flush=True,
             )
 
@@ -516,7 +523,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--concurrencies", default="1,4,8,16")
     p.add_argument("--requests-per-level", type=int, default=0)
     p.add_argument("--warmup", type=int, default=2)
-    p.add_argument("--max-tokens", type=int, default=160)
+    p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--no-stream", dest="stream", action="store_false", default=True)
     p.add_argument("--same-frame", dest="unique_frames", action="store_false", default=True)

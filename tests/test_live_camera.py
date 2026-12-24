@@ -223,14 +223,15 @@ def test_camera_frame_rate_is_limited(livekit: _FakeLiveKit) -> None:
             on_frame=on_frame, max_fps=20,
         )
         task = asyncio.create_task(camera.run())
-        for _ in range(100):  # 100 FPS for a second
+        for _ in range(100):  # far more than 20 FPS
             livekit.camera.show(RED, size=(16, 16))
             await asyncio.sleep(0.01)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
-    assert 10 <= len(seen) <= 25
+    allowed = 20 * (seen[-1] - seen[0])  # measured, because timers of some systems are coarse
+    assert 0.5 * allowed <= len(seen) <= allowed + 3
 
 
 def test_broken_frames_are_reported_once(
@@ -297,6 +298,13 @@ async def _receive(ws: _InMemoryWebSocket, kind: str, **expected: Any) -> dict[s
         message = await ws.client_recv_json()
         if message["type"] == kind and all(message.get(k) == v for k, v in expected.items()):
             return message
+
+
+async def _received_until(ws: _InMemoryWebSocket, kind: str, **expected: Any) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    while not messages or messages[-1]["type"] != kind or any(messages[-1].get(k) != v for k, v in expected.items()):
+        messages.append(await ws.client_recv_json())
+    return messages
 
 
 def _received_so_far(ws: _InMemoryWebSocket) -> list[dict[str, Any]]:
@@ -369,11 +377,10 @@ def test_positions_stay_home_until_switched_on_and_never_go_to_the_brain(
                 turn = f"turn-{manager.calibration_store.version}"
                 await brain.client_send_json({"type": "asr", "payload": {"utterance_id": turn, "text": "你看这个"}})
                 await show(3)
-                await asyncio.sleep(0.1)
-                return _received_so_far(brain)
+                return await _received_until(brain, "vision_feedback", source="asr")
 
             to_brain = await use_the_brain_channel()
-            to_robot = _received_so_far(robot)
+            to_robot = await _received_until(robot, "vision_feedback") + _received_so_far(robot)
             assert {m["type"] for m in to_robot} == {"vision_feedback"}
             assert not any(coordinates_in(m) for m in to_robot)
 

@@ -55,6 +55,7 @@ async def _run_level(
     frames_per_robot: int,
     asr_every_n_frames: int,
     target_frame_interval_s: float,
+    spread_asr: bool = False,
 ) -> dict[str, Any]:
     fast_e2e_ms: list[float] = []
     fast_infer_ms: list[float] = []
@@ -89,7 +90,7 @@ async def _run_level(
         if fb is not None and fb.timings_ms.get("vlm_ms", 0.0) > 0:
             vlm_ok += 1
             vlm_e2e_ms.append(v_ms)
-            if ("（张三）" in fb.semantic_answer) or ("（李四）" in fb.semantic_answer):
+            if any(name in fb.semantic_answer + fb.scene_summary for name in ("（张三）", "（李四）")):
                 vlm_bound_ok += 1
             if sample_feedback is None:
                 sample_feedback = {
@@ -107,6 +108,7 @@ async def _run_level(
         rid = f"l{num_robots}_robot_{idx:02d}"
         sess = mgr.get_or_create(rid)
         base_ts = int(time.time() * 1000) + idx * 17
+        asr_offset = idx * asr_every_n_frames // num_robots if spread_asr else 0
         for f in range(frames_per_robot):
             tf0 = time.perf_counter()
             ts = base_ts + f * 66
@@ -142,7 +144,7 @@ async def _run_level(
                 detected_objects.add(obj.label)
 
             # Decoupled slow-layer ASR task (never blocks fast-layer frame loop!)
-            if f > 0 and (f % asr_every_n_frames == 0):
+            if f > 0 and (f + asr_offset) % asr_every_n_frames == 0:
                 asr_tasks.append(asyncio.create_task(_fire_asr(sess, rid, f, ts)))
 
             if target_frame_interval_s > 0:
@@ -270,6 +272,7 @@ async def run_colocated_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     frames_per_robot=args.frames,
                     asr_every_n_frames=args.asr_every,
                     target_frame_interval_s=args.frame_interval,
+                    spread_asr=args.spread_asr,
                 )
                 levels.append(lv)
                 fl = lv["fast_layer"]
@@ -312,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--robots", default="4,8,10")
     p.add_argument("--frames", type=int, default=16)
     p.add_argument("--asr-every", type=int, default=8)
+    p.add_argument("--spread-asr", action="store_true", help="Robots ask in turn instead of all in the same instant")
     p.add_argument("--frame-interval", type=float, default=0.0, help="Optional pacing per robot frame (0 = max throughput)")
     p.add_argument("--output", default="benchmarks/results/bench_colocated_5090.json")
     ns = p.parse_args(argv)

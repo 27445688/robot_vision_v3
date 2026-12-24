@@ -596,17 +596,34 @@ def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path:
             "gaze_target": "person_1",
             "distance_m": 1.4,
             "semantic_answer": "尾段关键VLM输出必须保留",
-            "scene_summary": "",
+            "scene_summary": "左边的人坐在桌前",
             "emotion": "happy",
             "person_emotions": {"person_1": "happy"},
             "vlm_ms": 510.0,
         }
     )
+    fake_tl.append({**fake_tl[-1], "trigger": "asr", "semantic_answer": "", "scene_summary": "", "error": "timeout"})
     rep["timeline"] = fake_tl
     md = _render_markdown_report(rep)
-    assert "尾段关键VLM输出必须保留" in md
+    assert "尾段关键VLM输出必须保留<br>左边的人坐在桌前" in md  # the description is what has to be judged
+    assert "看图失败：timeout" in md
     assert "完整保留全部 VLM 语义行" in md
     assert "开心" in md
+
+
+def test_long_descriptions_fit_into_the_annotated_picture() -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    from benchmarks.replay_video import _wrap
+
+    draw, font = ImageDraw.Draw(Image.new("RGB", (640, 100))), ImageFont.load_default()
+    text = "".join(chr(ord("a") + i % 26) for i in range(150))
+    lines = _wrap(draw, text, font, 600, 2)
+    assert len(lines) == 2 and "".join(lines) == text
+    assert all(draw.textlength(line, font=font) <= 600 for line in lines)
+    cut = _wrap(draw, text * 3, font, 600, 2)
+    assert len(cut) == 2 and cut[-1].endswith("…")
+    assert _wrap(draw, "", font, 600, 2) == []
 
 
 def test_passing_motion_vlm_mark_translation_and_emotion_visibility_guard() -> None:

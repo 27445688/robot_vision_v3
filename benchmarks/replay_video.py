@@ -224,6 +224,20 @@ def _parse_register_specs(specs: list[str]) -> list[tuple[str, Path]]:
     return out
 
 
+def _wrap(draw: Any, text: str, font: Any, max_width: int, max_lines: int) -> list[str]:
+    """Break text without spaces into lines that fit; whatever is left over ends in an ellipsis."""
+    lines: list[str] = []
+    while text and len(lines) < max_lines:
+        end = len(text)
+        while end > 1 and draw.textlength(text[:end], font=font) > max_width:
+            end -= 1
+        lines.append(text[:end])
+        text = text[end:]
+    if text:
+        lines[-1] = lines[-1][:-1] + "…"
+    return lines
+
+
 def _draw_annotated_frame(
     bgr: np.ndarray,
     snapshot: WorldSnapshot,
@@ -314,16 +328,24 @@ def _draw_annotated_frame(
 
     # Bottom Qwen4 semantic subtitle bar (Chinese emotion & trigger labels)
     if latest_fb is not None and (latest_fb.semantic_answer or latest_fb.scene_summary):
-        sub_h = max(48, int(round(h * 0.095)))
-        draw.rectangle([0, h - sub_h, w, h], fill=(12, 16, 24, 210))
         emo_zh = emotion_to_zh(latest_fb.emotion)
         trig_zh = _TRIGGER_ZH.get(latest_fb.trigger, latest_fb.trigger)
-        ans = latest_fb.semantic_answer or latest_fb.scene_summary
-        line1 = f"[Qwen4/{trig_zh} | 情绪:{emo_zh}] {ans}"
-        line2 = f"场景摘要: {latest_fb.scene_summary}" if latest_fb.scene_summary else ""
-        draw.text((12, h - sub_h + 6), line1[:85], fill=(255, 240, 160, 255), font=font_md)
-        if line2:
-            draw.text((12, h - sub_h + 6 + max(20, sub_h // 2 - 4)), line2[:95], fill=(205, 225, 245, 255), font=font_sm)
+        ans = f"看图失败：{latest_fb.error}" if latest_fb.error else latest_fb.semantic_answer
+        rows = [
+            (line, font_md, (255, 240, 160, 255))
+            for line in _wrap(draw, f"[Qwen4/{trig_zh} | 情绪:{emo_zh}] {ans}", font_md, w - 24, 1)
+        ]
+        if latest_fb.scene_summary:
+            rows += [
+                (line, font_sm, (205, 225, 245, 255))
+                for line in _wrap(draw, f"场景摘要: {latest_fb.scene_summary}", font_sm, w - 24, 2)
+            ]
+        heights = [draw.textbbox((0, 0), "国", font=font)[3] + 6 for _line, font, _fill in rows]
+        y = h - sum(heights) - 8
+        draw.rectangle([0, y - 4, w, h], fill=(12, 16, 24, 210))
+        for (line, font, fill), height in zip(rows, heights):
+            draw.text((12, y), line, fill=fill, font=font)
+            y += height
 
     return cv2.cvtColor(np.asarray(pil_img, dtype=np.uint8), cv2.COLOR_RGB2BGR)
 
@@ -414,7 +436,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
 
     for item in display_tl:
         ev_str = ", ".join(item.get("events") or [])[:48] or "-"
-        ans = (item.get("semantic_answer") or item.get("scene_summary") or "-").replace("|", "｜")
+        answer = f"看图失败：{item['error']}" if item.get("error") else item.get("semantic_answer")
+        ans = "<br>".join(part for part in (answer, item.get("scene_summary")) if part).replace("|", "｜") or "-"
         emo = emotion_to_zh(item.get("emotion")) if item.get("emotion") else "-"
         pe_raw = item.get("person_emotions") or {}
         pe_zh = {k: emotion_to_zh(v) for k, v in pe_raw.items()}
@@ -660,7 +683,7 @@ async def run_video_replay(
                     latest_fb = fb
                     vlm_calls += 1
                     vms = float(fb.timings_ms.get("vlm_ms", 0.0))
-                    if vms > 0.0 or srv.semantic_vlm.provider == "fake":
+                    if fb.status == "ok":
                         vlm_succeeded += 1
                         vlm_ms_samples.append(round(vms, 2))
                     if fb.emotion:
@@ -682,6 +705,7 @@ async def run_video_replay(
                             "gaze_mode": cmd.mode,
                             "gaze_target": cmd.target_name or cmd.target_person_id,
                             "distance_m": cmd.distance_m,
+                            "error": fb.error,
                             "semantic_answer": fb.semantic_answer,
                             "scene_summary": fb.scene_summary,
                             "emotion": fb.emotion,
