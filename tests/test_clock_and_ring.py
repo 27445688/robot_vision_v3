@@ -1,4 +1,4 @@
-"""Tests for 6-stage PipelineClock and source-clock-aligned FrameRing."""
+"""Tests for 6-stage PipelineClock and the FrameRing history."""
 
 from __future__ import annotations
 
@@ -13,17 +13,17 @@ from vision_v3.core.frame_ring import FrameRing
 from vision_v3.core.types import StereoFrame, WorldSnapshot
 
 
-def _make_snapshot(frame_id: int, device_ts_ms: int, *, head_moving: bool = False) -> WorldSnapshot:
+def _make_snapshot(frame_id: int, arrived_ms: int, *, head_moving: bool = False) -> WorldSnapshot:
     img = np.zeros((120, 160, 3), dtype=np.uint8)
     frame = StereoFrame(
         robot_id="robot_a",
         frame_id=frame_id,
-        device_ts_ms=device_ts_ms,
-        received_ts_ms=device_ts_ms + 10,
+        device_ts_ms=arrived_ms,
+        received_ts_ms=arrived_ms,
         left_bgr=img,
         head_moving=head_moving,
     )
-    return WorldSnapshot(robot_id="robot_a", frame=frame)
+    return WorldSnapshot(robot_id="robot_a", frame=frame, arrived_ms=arrived_ms)
 
 
 def test_clock_recorder_persists_jsonl_and_percentiles(tmp_path: Path) -> None:
@@ -48,27 +48,35 @@ def test_clock_recorder_persists_jsonl_and_percentiles(tmp_path: Path) -> None:
     assert json.loads(lines[-1])["frame_id"] == 10
 
 
-def test_frame_ring_shows_after_and_async_wait_after_head_settle() -> None:
-    async def scenario() -> None:
-        ring: FrameRing[WorldSnapshot] = FrameRing(maxlen=8)
-        ring.push(_make_snapshot(1, 1000, head_moving=False))
-        ring.push(_make_snapshot(2, 1100, head_moving=True))
+def test_frame_ring_keeps_ten_seconds_thinned_but_always_the_newest() -> None:
+    ring: FrameRing[WorldSnapshot] = FrameRing(keep_ms=10_000, min_gap_ms=200)
+    for i in range(20 * 15):  # 20 s at 15 FPS
+        ring.push(_make_snapshot(i, 100_000 + i * 67))
+        assert ring.latest().frame.frame_id == i
+    newest_ms = ring.latest().arrived_ms
+    kept = ring.between(0, newest_ms)
+    assert 40 <= len(kept) <= 52  # about five per second instead of 150 full camera images
+    assert newest_ms - 10_000 <= kept[0].arrived_ms <= newest_ms - 9_700
+    assert [s.arrived_ms for s in ring.between(newest_ms - 1000, newest_ms - 500)] == [
+        s.arrived_ms for s in kept if newest_ms - 1000 <= s.arrived_ms <= newest_ms - 500
+    ]
 
-        # Stale frame before 1150 is rejected; moving frame at 1100 is rejected when require_head_still=True
-        assert ring.shows_after(1150) is None
-        assert ring.shows_after(1050, require_head_still=True) is None
+
+def test_frame_ring_waits_for_a_frame_after_the_head_has_settled() -> None:
+    async def scenario() -> None:
+        ring: FrameRing[WorldSnapshot] = FrameRing()
+        ring.push(_make_snapshot(1, 1000))
 
         async def producer() -> None:
             await asyncio.sleep(0.02)
-            ring.push(_make_snapshot(3, 1200, head_moving=True))  # still turning
+            ring.push(_make_snapshot(2, 1300, head_moving=True))
             await asyncio.sleep(0.02)
-            ring.push(_make_snapshot(4, 1260, head_moving=False))  # settled!
+            ring.push(_make_snapshot(3, 1600))
 
         task = asyncio.create_task(producer())
-        snap = await ring.wait_after(1150, require_head_still=True, timeout_s=0.5)
+        still = await ring.wait_for(lambda s: s.arrived_ms >= 1200 and not s.frame.head_moving, timeout_s=0.5)
         await task
-        assert snap is not None
-        assert snap.frame.frame_id == 4
-        assert snap.frame.head_moving is False
+        assert still is not None and still.frame.frame_id == 3
+        assert await ring.wait_for(lambda s: s.arrived_ms >= 9000, timeout_s=0.02) is None
 
     asyncio.run(scenario())

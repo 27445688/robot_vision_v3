@@ -1,9 +1,9 @@
-"""Minimal 2-in-2-out contracts decoupling Embedded, Brain (AnnieHarbor), and Vision Cloud.
+"""Wire contracts between the robot, the brain and Vision V3.
 
-Coordinate convention (Robot Base Frame):
-- yaw_deg:   0 = straight ahead, positive = robot's LEFT, negative = robot's RIGHT.
-- pitch_deg: 0 = level horizon, positive = UP, negative = DOWN.
-- distance_m: metric depth Z in meters from camera optical center.
+Coordinates sent out are pixels of the analysed frame, origin top-left. V3 says who is where in the
+picture; turning the head towards them is computed on the robot. ``distance_m`` is the depth from
+the camera. Angles sent in (neck pose, sound direction): yaw positive = robot's left, pitch
+positive = up.
 """
 
 from __future__ import annotations
@@ -15,6 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class WireModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
+
+
+class PixelBox(WireModel):
+    x1: int
+    y1: int
+    x2: int
+    y2: int
 
 
 # =========================== IN 1: Embedded -> Vision ===========================
@@ -54,14 +61,20 @@ class EmbeddedTelemetry(WireModel):
 
 
 class AsrEvent(WireModel):
-    """Speech transcription event forwarded by Brain to condition attention & VLM."""
+    """One user utterance from the brain. Every finished one makes V3 look once.
+
+    ``speech_*_ago_ms`` say how long before sending the user started and stopped talking. They are
+    durations, so the brain's clock need not match V3's.
+    """
 
     type: Literal["asr.event"] = "asr.event"
     robot_id: str = Field(..., min_length=1)
     utterance_id: str = Field(..., min_length=1)
     text: str
     is_final: bool = True
-    ts_ms: int = Field(..., ge=0)
+    speech_started_ago_ms: int | None = Field(default=None, ge=0)
+    speech_ended_ago_ms: int | None = Field(default=None, ge=0)
+    ts_ms: int = Field(default=0, ge=0)
     speaker_name: str | None = None
     speaker_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     language: str = "zh"
@@ -77,15 +90,24 @@ class VisionDirective(WireModel):
     target_name: str | None = None
     target_person_id: str | None = None
     question: str | None = None
+    fresh_frame: bool = False  # ask_vision: only use a frame captured after this request (head just turned)
     ttl_ms: int | None = Field(default=None, ge=200)
-    ts_ms: int = Field(..., ge=0)
+    ts_ms: int = Field(default=0, ge=0)
 
 
 # ========================== OUT 1: Vision -> Embedded ===========================
 
 
+class PersonInFrame(WireModel):
+    person_id: str
+    name: str | None = None
+    face_box: PixelBox | None = None  # None while the face is not visible, e.g. turned away
+    body_box: PixelBox | None = None
+    distance_m: float | None = None
+
+
 class GazeTargetCommand(WireModel):
-    """High-frequency (15-30Hz) robot-body-frame gaze command for smooth servo control."""
+    """Per frame: everybody's position in the picture, and which of them the robot is following."""
 
     type: Literal["vision.gaze_target"] = "vision.gaze_target"
     schema_version: Literal[3] = 3
@@ -97,9 +119,12 @@ class GazeTargetCommand(WireModel):
     state: Literal["tracking", "waiting", "idle"]
     target_person_id: str | None = None
     target_name: str | None = None
-    target_yaw_deg: float | None = None
-    target_pitch_deg: float | None = None
+    frame_width: int = 0
+    frame_height: int = 0
+    face_box: PixelBox | None = None
+    body_box: PixelBox | None = None
     distance_m: float | None = None
+    people: list[PersonInFrame] = Field(default_factory=list)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     reason: str = ""
     request_id: str | None = None
@@ -111,11 +136,12 @@ class GazeTargetCommand(WireModel):
 class PersonSummary3D(WireModel):
     person_id: str
     name: str | None = None
+    label: str | None = None  # how the description refers to this person, e.g. "左边的人"
     identity_state: Literal["identified", "pending", "unknown", "no_face"] = "unknown"
     distance_m: float | None = None
     depth_source: Literal["stereo", "mono_prior", "none"] = "none"
-    azimuth_deg: float | None = None
-    elevation_deg: float | None = None
+    face_box: PixelBox | None = None
+    body_box: PixelBox | None = None
     facing_robot: bool = False
     lip_speaking: bool = False
     is_waving: bool = False
@@ -136,7 +162,10 @@ class DeciderAnswerPayload(WireModel):
 
 
 class VisionFeedback(WireModel):
-    """Event-driven & ASR-conditioned semantic feedback for Brain dialogue generation."""
+    """What one look saw: a description and emotions for the brain to put into its own words.
+
+    With ``status="failed"`` there is no answer; ``scene_summary`` then only lists who is there.
+    """
 
     type: Literal["vision.feedback"] = "vision.feedback"
     schema_version: Literal[3] = 3
@@ -145,6 +174,8 @@ class VisionFeedback(WireModel):
     device_ts_ms: int
     generated_ts_ms: int
     trigger: Literal["asr", "scene_change", "directive", "heartbeat"]
+    status: Literal["ok", "failed"] = "ok"
+    error: Literal["no_frame", "timeout", "model_error", "bad_output"] | None = None
     utterance_id: str | None = None
     request_id: str | None = None
     active_speaker: PersonSummary3D | None = None

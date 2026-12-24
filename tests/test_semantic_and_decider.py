@@ -25,7 +25,7 @@ from vision_v3.semantic.decider import HybridSocialDecider, addressed_to_robot, 
 from vision_v3.semantic.marks import Mark, _draw_marks_pil, bind_names, choose_marks
 from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
 from vision_v3.semantic.trigger import SemanticTriggerPolicy
-from vision_v3.semantic.vlm_client import FakeVlmClient, VlmResponse
+from vision_v3.semantic.vlm_client import FakeVlmClient
 from vision_v3.session.manager import SessionManager
 
 
@@ -128,10 +128,14 @@ def test_set_of_mark_hides_names_from_vlm_and_binds_locally_with_fallback() -> N
     assert bound_dedup == "（张三）正看着机器人。"
     assert used_dedup == {1}
 
+    # Someone nobody knows is referred to by place; "P1" means nothing to whoever reads the text
     unnamed_marks = [Mark(number=1, person_id="p1", name=None, box=Box(10, 10, 80, 120), side="画面左边")]
     bound_unnamed, used_unnamed = bind_names("P1在看书，【1】也在看。", unnamed_marks)
-    assert bound_unnamed == "P1在看书，也在看。"
+    assert bound_unnamed == "左边的人在看书，也在看。"
     assert used_unnamed == set()
+    # ... unless the model has described them already
+    assert bind_names("左边穿黑衣服的人【1】在看书。", unnamed_marks)[0] == "左边穿黑衣服的人在看书。"
+    assert bind_names("左边穿黑衣服的人【1】在看书。", marks)[0] == "左边穿黑衣服的人（张三）在看书。"
 
     # Compact single-line JSON instruction is present in static system prompt
     assert "单行紧凑 JSON" in SYSTEM_PROMPT_V3
@@ -171,58 +175,21 @@ def _make_manager(tmp_path: Path, vlm: FakeVlmClient, det: FakeDetPoseBackend | 
     return SessionManager(srv, gpu_pool=pool, semantic_service=UnifiedSemanticService(srv.semantic_vlm, client=vlm))
 
 
-def test_full_sentence_is_analyzed_even_after_a_partial_pre_trigger() -> None:
+def test_every_finished_sentence_is_looked_at_exactly_once() -> None:
     policy = SemanticTriggerPolicy()
     stream = [
-        ("你看", False, True),  # first visual partial: pre-trigger once
-        ("你看我手里", False, False),  # further partials of the same utterance are ignored
-        ("你看我手里这个杯子好看吗", True, True),  # the full question must never be dropped
-        ("你看我手里这个杯子好看吗", True, False),  # re-sent final
-        ("你看我手里这个", False, False),  # late partial after the final
+        ("u1", "你看", False, False),  # interim text never wakes the model
+        ("u1", "你看我手里这个", False, False),
+        ("u1", "你看我手里这个杯子好看吗", True, True),
+        ("u1", "你看我手里这个杯子好看吗", True, False),  # sent twice
+        ("u2", "我头发乱不乱", True, True),  # needs the camera although no keyword says so
+        ("u3", "嗯", True, False),
+        ("u1", "你看我手里这个杯子好看吗", True, False),  # sent again later
     ]
-    for i, (text, is_final, expected) in enumerate(stream):
-        asr = AsrEvent(robot_id="robot_a", utterance_id="u1", text=text, is_final=is_final, ts_ms=5000 + i * 200)
-        decision = policy.evaluate_asr(asr, now_ms=asr.ts_ms, thresholds=SemanticTriggerThresholds())
+    for utterance_id, text, is_final, expected in stream:
+        asr = AsrEvent(robot_id="robot_a", utterance_id=utterance_id, text=text, is_final=is_final)
+        decision = policy.evaluate_asr(asr, thresholds=SemanticTriggerThresholds())
         assert decision.should_run is expected, (text, is_final, decision.reason)
-
-    follow_up = AsrEvent(robot_id="robot_a", utterance_id="u2", text="那这个呢", is_final=False, ts_ms=9000)
-    assert policy.evaluate_asr(follow_up, now_ms=9000, thresholds=SemanticTriggerThresholds()).should_run is True
-
-
-def test_slow_partial_answer_never_arrives_after_the_full_sentence(tmp_path: Path) -> None:
-    class _EchoVlm(FakeVlmClient):
-        """Answers with the utterance it was asked about; the partial is the slower of the two."""
-
-        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
-            said = next((ln[6:] for ln in user_prompt.splitlines() if ln.startswith("用户刚才说：")), "")
-            await asyncio.sleep(0.12 if said == "你看" else 0.01)
-            return VlmResponse(text="", structured={"semantic_answer": said}, model="m", provider="fake", latency_ms=1.0)
-
-    mgr = _make_manager(tmp_path, _EchoVlm())
-    broadcast: list[str] = []
-
-    async def run() -> None:
-        sess = mgr.get_or_create("robot_a")
-        img = np.zeros((240, 320, 3), dtype=np.uint8)
-        await sess.process_frame(StereoFrame("robot_a", 1, 5000, 5005, img))
-        sess.add_feedback_listener(lambda _snap, fb, _source: broadcast.append(fb.semantic_answer))
-
-        def say(text: str, is_final: bool):
-            return sess.handle_asr(
-                AsrEvent(robot_id="robot_a", utterance_id="u1", text=text, is_final=is_final, ts_ms=5010)
-            )
-
-        partial = asyncio.create_task(say("你看", False))
-        await asyncio.sleep(0.03)
-        final = await say("你看我手里这个杯子好看吗", True)
-        assert final is not None and final.semantic_answer == "你看我手里这个杯子好看吗"
-        assert await partial is None
-
-    try:
-        asyncio.run(run())
-        assert broadcast == ["你看我手里这个杯子好看吗"]
-    finally:
-        mgr.close()
 
 
 def test_ongoing_state_wakes_vlm_once_despite_detector_flicker() -> None:
@@ -241,10 +208,10 @@ def test_ongoing_state_wakes_vlm_once_despite_detector_flicker() -> None:
                 fired.append(str(decision.trigger))
         return fired
 
-    # Holding a cup for a minute: one call for the event, then only the 6 s presence heartbeat
+    # Holding a cup for a minute: one look for the event, then only the slow refresh
     first_minute = run_for(100_000, 60, "object_presented:person_1:cup")
     assert first_minute.count("scene_change") == 1
-    assert 8 <= first_minute.count("heartbeat") <= 10
+    assert first_minute.count("heartbeat") == 4
 
     # Put down for longer than event_rearm_ms, then picked up again: that is a new event
     assert "scene_change" not in run_for(161_000, 5, None)
@@ -276,7 +243,7 @@ def test_event_raised_during_debounce_or_inflight_call_is_not_lost() -> None:
     held = policy.evaluate_frame(
         _snapshot_at(12_000, *both), ["person_entered:person_2"], thresholds=thresholds, busy=True
     )
-    assert not held.should_run and held.reason == "semantic_inflight"
+    assert not held.should_run and held.reason == "busy"
     assert policy.evaluate_frame(_snapshot_at(12_067, *both), [], thresholds=thresholds).events == (
         "person_entered:person_2",
     )
@@ -303,7 +270,7 @@ def test_deferred_newcomer_event_reaches_vlm_prompt_and_feedback(tmp_path: Path)
         assert (await sess.process_frame(StereoFrame("robot_a", 1, 5000, 5005, img))).feedback is not None
         two_people["on"] = True
         assert (await sess.process_frame(StereoFrame("robot_a", 2, 5300, 5305, img))).feedback is None
-        step = await sess.process_frame(StereoFrame("robot_a", 3, 6300, 6305, img))
+        step = await sess.process_frame(StereoFrame("robot_a", 3, 8100, 8105, img))
         assert step.feedback is not None and step.feedback.trigger == "scene_change"
         assert step.feedback.events[0] == "person_entered:person_2"
         assert "P2刚进入画面" in vlm.last_user_prompt

@@ -24,6 +24,10 @@ serve = [
     "uvicorn[standard]>=0.30.0",
     "websockets>=13.0",
 ]
+live = [
+    "livekit>=1.0,<2",
+    "livekit-api>=1.0",
+]
 gpu = [
     "onnxruntime-gpu>=1.19.0",
     "tensorrt>=10.0.0",

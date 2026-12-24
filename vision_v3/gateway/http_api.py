@@ -27,6 +27,7 @@ from vision_v3.gateway.ws_protocol import (
     handle_brain_websocket,
     handle_robot_websocket,
 )
+from vision_v3.ingest.livekit_camera import LiveCameras
 from vision_v3.perception.stereo import split_sxs_stereo
 from vision_v3.session.manager import SessionManager
 
@@ -51,7 +52,7 @@ class FaceDeleteRequest(BaseModel):
 _PROTECTED_DOC_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
 
 
-def _build_metrics_payload(mgr: SessionManager) -> dict[str, Any]:
+def _build_metrics_payload(mgr: SessionManager, cameras: LiveCameras) -> dict[str, Any]:
     sessions = mgr.list_sessions()
     total_frames = sum(int(s.get("frames_processed", 0)) for s in sessions)
     face_runs = sum(int(s.get("face_reid_runs", 0)) for s in sessions)
@@ -66,6 +67,7 @@ def _build_metrics_payload(mgr: SessionManager) -> dict[str, Any]:
         "face_reid_skip_rate": round(face_skips / face_total, 4) if face_total > 0 else 0.0,
         "gpu_pool": mgr.gpu_pool.stats(),
         "clock_summary": mgr.clock_recorder.summary(),
+        "live_cameras": cameras.status(),
     }
 
 
@@ -110,13 +112,16 @@ def _decode_jpeg_b64_to_bgr(data_b64: str) -> np.ndarray:
 
 def create_app(manager: SessionManager | None = None) -> FastAPI:
     mgr = manager or SessionManager()
+    cameras = LiveCameras(mgr)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(mgr.gpu_pool.warmup)
         try:
+            cameras.start()
             yield
         finally:
+            await cameras.aclose()
             await mgr.aclose()
 
     app = FastAPI(title="Robot Vision V3 Cloud Service", version="3.0.0-alpha.1", lifespan=_lifespan)
@@ -145,7 +150,7 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
 
     @app.get("/api/v3/metrics", response_model=None)
     def metrics(format: str = "json") -> Any:  # noqa: A002
-        payload = _build_metrics_payload(mgr)
+        payload = _build_metrics_payload(mgr, cameras)
         if format.strip().lower() in {"prometheus", "prom", "text"}:
             return PlainTextResponse(
                 _render_prometheus_metrics(payload),

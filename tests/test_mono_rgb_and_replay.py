@@ -354,11 +354,11 @@ def test_p0_p2_bind_names_preserves_unnamed_subjects_and_dedups() -> None:
         Mark(number=2, person_id="person_2", name=None, box=Box(200, 10, 300, 200), side="画面中间"),
     ]
     out, used = bind_names("办公室内，【1】和【2】正在办公桌前工作，【1】看了看屏幕，【9】不存在。", marks)
-    assert out == "办公室内，P1和P2正在办公桌前工作，看了看屏幕，不存在。"
+    assert out == "办公室内，左边的人和中间的人正在办公桌前工作，看了看屏幕，不存在。"
     assert used == set()
 
     out_dedup, _ = bind_names("P1【1】在看书，【2】也在看。", marks)
-    assert out_dedup == "P1在看书，P2也在看。"
+    assert out_dedup == "左边的人在看书，中间的人也在看。"
 
 
 def test_p0_p2_hand_raised_debounce_and_person_left_grace_hysteresis() -> None:
@@ -428,12 +428,17 @@ def test_p0_p2_hand_raised_debounce_and_person_left_grace_hysteresis() -> None:
     d7 = eng.step(WorldSnapshot("robot_a", StereoFrame("robot_a", 7, 2800, 2805, img), people=[_p("person_1", clear_box)]), calibration=cal)
     assert "person_left:person_2" in d7.events
 
-    # SemanticTriggerPolicy enforces dedicated hand_raised_vlm_cooldown_ms
+    # A raised hand or a blink is reported as an event but never wakes the large model on its own
     pol = SemanticTriggerPolicy()
-    s_snap1 = WorldSnapshot("robot_a", StereoFrame("robot_a", 10, 5000, 5005, img), people=[_p("person_1", clear_box)])
-    assert pol.evaluate_frame(s_snap1, ["hand_raised:person_1"], thresholds=cal.semantic_trigger).should_run is True
-    s_snap2 = WorldSnapshot("robot_a", StereoFrame("robot_a", 11, 7000, 7005, img), people=[_p("person_1", clear_box)])
-    assert pol.evaluate_frame(s_snap2, ["hand_raised:person_1"], thresholds=cal.semantic_trigger).should_run is False
+    snap = WorldSnapshot("robot_a", StereoFrame("robot_a", 10, 5000, 5005, img), people=[_p("person_1", clear_box)])
+    assert pol.evaluate_frame(snap, ["person_entered:person_1"], thresholds=cal.semantic_trigger).should_run is True
+    later = WorldSnapshot("robot_a", StereoFrame("robot_a", 11, 9500, 9505, img), people=[_p("person_1", clear_box)])
+    for event, look in (
+        ("hand_raised:person_1", False),
+        ("expression_changed:person_1:eyes_closed", False),
+        ("expression_changed:person_1:smile", True),
+    ):
+        assert pol.evaluate_frame(later, [event], thresholds=cal.semantic_trigger).should_run is look, event
 
 
 def test_p0_p2_mono_profile_distance_lip_gate_and_unidentified_face_reid_throttle(tmp_path: Path) -> None:

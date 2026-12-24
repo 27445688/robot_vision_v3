@@ -40,6 +40,7 @@ def test_legacy_v2_adapter_emits_people_face_gesture_and_visualllm() -> None:
         body_box=Box(120, 40, 360, 460),
         confidence=0.95,
         face=FaceObservation(Box(190, 60, 290, 170), 0.94),
+        face_box=Box(190, 60, 290, 170),
         position_3d=Vec3(0.0, 0.0, 0.95),
         body_azimuth_deg=0.0,
         gestures=["single_finger"],

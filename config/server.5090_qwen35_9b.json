@@ -48,7 +48,7 @@
     "max_marks": 6,
     "privacy_mask_names": true,
     "max_concurrency": 10,
-    "max_tokens": 160,
+    "max_tokens": 256,
     "temperature": 0.0,
     "enable_thinking": false,
     "response_format_json": true,

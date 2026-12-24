@@ -316,8 +316,7 @@ def test_ws_reconnect_preserves_handler_and_partial_asr_short_circuits(tmp_path:
         sess_empty = mgr.get_or_create("robot_empty_asr")
         t0 = time.perf_counter()
         fb = await sess_empty.handle_asr(
-            AsrEvent(robot_id="robot_empty_asr", utterance_id="u_part", text="今天天气", is_final=False, ts_ms=1000),
-            wait_frame_timeout_s=0.25,
+            AsrEvent(robot_id="robot_empty_asr", utterance_id="u_part", text="今天天气", is_final=False, ts_ms=1000)
         )
         assert fb is None
         assert (time.perf_counter() - t0) * 1000.0 < 80.0

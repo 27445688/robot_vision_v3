@@ -125,7 +125,7 @@ class LegacyV2CompatAdapter:
         cmd = attention.command
         people_payload = []
         for p in snapshot.people:
-            fbox = p.face.box.clipped(w, h) if p.face else None
+            fbox = p.face_box.clipped(w, h) if p.face_box else None
             people_payload.append(
                 {
                     "subject_id": p.person_id,
@@ -166,8 +166,8 @@ class LegacyV2CompatAdapter:
         w, h = snapshot.frame.width, snapshot.frame.height
         target = attention.target_person
         tracks = []
-        if target is not None and target.face is not None:
-            box = target.face.box.clipped(w, h)
+        if target is not None and target.face_box is not None:
+            box = target.face_box.clipped(w, h)
             ratio = _area_ratio(box, w, h)
             if ratio is not None:
                 tracks.append(
@@ -232,7 +232,7 @@ class LegacyV2CompatAdapter:
             "changes": list(feedback.events)[:16],
         }
         facts = fit_v2_facts_budget(raw_facts, allow_identity=self.config.allow_identity_in_facts)
-        description = (feedback.semantic_answer or feedback.scene_summary or "当前画面无明显变化。")[:800]
+        description = (feedback.scene_summary or feedback.semantic_answer or "当前画面无明显变化。")[:800]
         return {
             "type": "visualllm",
             "schema_version": 2,

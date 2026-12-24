@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -211,19 +211,27 @@ class AttentionThresholds(StrictModel):
     weights: AttentionWeights = Field(default_factory=AttentionWeights)
 
 
+_RETIRED_TRIGGER_KEYS = {"visual_trigger_keywords", "hand_raised_vlm_cooldown_ms"}
+
+
 class SemanticTriggerThresholds(StrictModel):
-    min_event_interval_ms: int = Field(default=1200, ge=0)
+    # Background looks: at most one per min_event_interval_ms when something changes, else one per
+    # heartbeat_interval_ms while somebody is there
+    min_event_interval_ms: int = Field(default=3000, ge=0)
+    heartbeat_interval_ms: int = Field(default=15000, ge=500)
     # An event that already woke the VLM counts as new again only after this long without being seen
     event_rearm_ms: int = Field(default=3000, ge=0)
-    hand_raised_vlm_cooldown_ms: int = Field(default=8000, ge=0)
-    heartbeat_interval_ms: int = Field(default=6000, ge=500)
     asr_min_chars: int = Field(default=2, ge=1)
-    visual_trigger_keywords: list[str] = Field(
-        default_factory=lambda: [
-            "看", "这个", "那个", "手里", "拿", "桌", "穿", "衣服", "表情",
-            "谁", "左边", "右边", "前面", "后面", "颜色", "字", "像", "好看",
-        ]
-    )
+    # Speech recognisers wait for silence before they report the end of speech
+    speech_end_lag_ms: int = Field(default=700, ge=0, le=3000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_keys(cls, data: Any) -> Any:
+        """Calibration files written for earlier versions must keep loading."""
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if k not in _RETIRED_TRIGGER_KEYS}
+        return data
 
 
 class MonocularThresholds(StrictModel):
@@ -264,10 +272,19 @@ class StereoCameraProfile(StrictModel):
 CameraProfile = StereoCameraProfile
 
 
+class LiveCameraConfig(StrictModel):
+    """A LiveKit camera that V3 watches itself. Server address and keys come from the environment."""
+
+    room: str = Field(..., min_length=1)
+    source: str = Field(..., min_length=1)  # identity of the participant that publishes the camera
+    max_fps: float = Field(default=15.0, gt=0.0, le=60.0)
+
+
 class RobotProfile(StrictModel):
     tenant_id: str = "default"
     mic_mount: Literal["base", "head"] = "base"
     stereo: StereoCameraProfile = Field(default_factory=StereoCameraProfile)
+    live_camera: LiveCameraConfig | None = None  # None: the robot pushes its frames
 
 
 class RobotRegistryConfig(StrictModel):

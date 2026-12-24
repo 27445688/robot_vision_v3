@@ -1,9 +1,11 @@
 # Robot Vision V3 — 桌面陪伴机器人的云端视觉服务
 
-机器人把摄像头画面、脖子舵机角度和麦克风声源方向传上来，本服务在 GPU 上完成人物检测、姿态、人脸识别和多人注意力判断，然后输出两路结果：
+本服务在 GPU 上分析机器人的摄像头画面，完成人物检测、姿态、人脸识别和多人注意力判断，然后输出两路结果：
 
-- **给机器人**：`gaze_target`，每处理一帧发一条，说明该看谁、头转到什么角度。
-- **给对话大脑**：`vision_feedback`，在用户说话、有人进入、挥手或拿起东西时，由视觉大模型生成一句描述和情绪判断。
+- **给机器人**：`gaze_target`，每处理一帧发一条，说明正在跟踪谁，以及这个人和他的脸在画面里的坐标。头怎么转由板载算法计算，V3 不输出转头角度。
+- **给对话大脑**：`vision_feedback`，用户每说完一句话就看一次图，由视觉大模型给出回答、画面描述和情绪。没人说话时，画面有变化也会更新。
+
+画面由 V3 自己从 LiveKit 房间取，也可以由机器人推送。用户说的话由大脑推送。
 
 面向固定在桌面上的社交陪伴机器人，交互距离 0.25–3.5 m。不做移动导航，也不做机械臂抓取。
 
@@ -12,9 +14,10 @@
 | 项 | 默认 | 可选 |
 | :--- | :--- | :--- |
 | 相机 | 单目 RGB，1280×720 | 全局快门双目并排（SxS） |
+| 画面来源 | 机器人通过 WebSocket 推送 | V3 从 LiveKit 房间订阅，见[配置方法](#从-livekit-取画面) |
 | 服务配置 | `config/server.5090_mono_rgb.json` | `config/server.5090_full_gpu.json` |
 | 快层（每帧运行） | 5 个 TensorRT FP16 引擎：RF-DETR Small、RTMW-L 133 点、SCRFD-10G、ArcFace R50、OSNet-AIN | 另加 Fast-FoundationStereo |
-| 慢层（语音或事件触发） | llama.cpp 上的 Qwen4-35B-A3B，端口 8888 | 其他 OpenAI 兼容的视觉模型 |
+| 慢层（每句话或画面变化时触发） | llama.cpp 上的 Qwen4-35B-A3B，端口 8888 | 其他 OpenAI 兼容的视觉模型 |
 | 硬件 | 单张 RTX 5090，Windows Server 2022 | — |
 
 单目和双目的能力差别很大：
@@ -31,8 +34,8 @@
 | :--- | :--- | :--- |
 | 部署 | 一台机器人独占一个进程和一份显存 | 模型只加载一份，多台机器人共享 GPU 并自动合批；每台机器人只有一个轻量会话 |
 | 模型 | 7 个模型、5 套框架，CPU / GPU 混用 | 快层全部在 GPU 上，慢层统一为 1 个视觉大模型 |
-| 看向谁 | 画面里最大的脸 | 声源方向、唇动、朝向、距离和声纹姓名共同打分，由 6 态状态机防抖 |
-| 画面理解 | 每秒轮询一次，每次裁图 1+N 张 | 语音或事件触发，整张图一次请求 |
+| 跟踪谁 | 画面里最大的脸 | 声源方向、唇动、朝向、距离和声纹姓名共同打分，由 6 态状态机防抖 |
+| 画面理解 | 每秒轮询一次，每次裁图 1+N 张 | 用户说完一句话或画面有变化时，整张图一次请求 |
 | 对接 | 协议分散 | “2 进 2 出”契约，并内置 v2 报文兼容（`compat/v2_adapter.py`） |
 
 ## 架构
@@ -40,12 +43,15 @@
 ```mermaid
 flowchart TB
     subgraph Edge["机器人端（多台）"]
-        CAM["单目 RGB 或双目 SxS + 舵机角 + 声源方向"]
+        CAM["摄像头：单目 RGB 或双目 SxS"]
+        BOARD["板载算法：按坐标转头"]
     end
+    LK["LiveKit 房间"]
     subgraph Brain["对话大脑（AnnieHarbor）"]
         ASR["ASR 文本 / 声纹姓名 / 指令"]
     end
     subgraph Cloud["Robot Vision V3"]
+        ING["ingest/<br/>订阅摄像头"]
         GW["gateway/<br/>WebSocket + HTTP"]
         MGR["session/<br/>每台机器人一个会话"]
         subgraph FastPool["inference/pool.py：每个分支一个工作线程，跨机器人合批"]
@@ -59,7 +65,8 @@ flowchart TB
         GAL["gallery/<br/>人脸库"]
     end
 
-    CAM --> GW
+    CAM --> LK --> ING --> MGR
+    CAM -. "或直接推送" .-> GW
     ASR --> GW
     GW --> MGR
     MGR <--> FastPool
@@ -67,8 +74,8 @@ flowchart TB
     FUS <--> GAL
     FUS --> ATT
     ATT --> SEM
-    ATT -- "gaze_target" --> Edge
-    SEM -- "vision_feedback" --> Brain
+    ATT -- "gaze_target：人物和人脸坐标" --> BOARD
+    SEM -- "vision_feedback：描述和情绪" --> Brain
 ```
 
 | 目录 | 内容 |
@@ -105,7 +112,7 @@ python3 -m vision_v3 bench --robots 16 --frames 12   # 离线并发演练，延�
 | `server.5090_qwen4.json`、`server.5090_qwen35_9b.json` | 只联调大模型，快层是假后端 |
 | `server.json` | 本地开发：快层是假后端，大模型指向本机 SGLang，带云端兜底 |
 
-另有 `calibration.json`（可热更新的业务阈值）和 `robots.example.json`（机器人登记表：租户、麦克风位置、相机标定）。
+另有 `calibration.json`（可热更新的业务阈值）和机器人登记表：`robots.example.json` 演示租户、麦克风位置和相机标定，`robots.live.example.json` 演示从 LiveKit 取画面。
 
 ## 在 RTX 5090 上运行
 
@@ -119,6 +126,25 @@ scripts\start_vision_v3_5090.bat --with-qwen4
 - 切换到双目：启动前执行 `set SERVER_CONFIG=config\server.5090_full_gpu.json`，并在机器人登记表里填写真实标定。
 - 常驻运行：`scripts\run_watchdog_5090.bat` 负责崩溃重启，`scripts\install_autostart_5090.bat` 注册开机自启。令牌等本地设置写在 `runtime_state\env.5090.bat`，该目录不进 git。
 - 用真实视频验证：`python -m vision_v3 replay --video 你的视频.mp4`，输出指标报告和标注视频。
+
+### 从 LiveKit 取画面
+
+不做这一步时，画面仍由机器人推送。
+
+1. 在 `.venv` 里安装客户端：`pip install -e ".[live]"`。
+2. 把 `config\robots.live.example.json` 复制为 `runtime_state\robots.json`，填写房间名 `room` 和发布摄像头的参与者身份 `source`。机器人的名字要和大脑使用的 `robot_id` 一致。
+3. 设置以下变量。手动启动时在同一个窗口里执行；常驻运行时写进 `runtime_state\env.5090.bat`。
+
+```bat
+set "ROBOTS_CONFIG=runtime_state\robots.json"
+set "LIVEKIT_URL=ws://你的LiveKit地址:7880"
+set "LIVEKIT_API_KEY=你的Key"
+set "LIVEKIT_API_SECRET=你的Secret"
+```
+
+V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也不发布任何内容。断线后每 5 秒重连一次，连接状态见 `GET /api/v3/metrics` 的 `live_cameras`。运行 V3 的机器必须能访问 LiveKit 服务器。
+
+几台机器人共用一路摄像头时，每登记一台就会多分析一遍，只登记正在使用的更省 GPU。
 
 ### 相机标定
 
@@ -135,7 +161,7 @@ scripts\start_vision_v3_5090.bat --with-qwen4
 
 ## 文档
 
-- [架构设计](docs/ARCHITECTURE_V3.md)：模型与部署、并发机制、身份判定、注意力、触发策略、已知限制
+- [架构设计](docs/ARCHITECTURE_V3.md)：模型与部署、并发机制、身份判定、注意力、什么时候看图、已知限制
 - [通信协议](docs/PROTOCOL_V3.md)：WebSocket / HTTP 接口、报文格式、v2 迁移
 - [v2 资产复用清单](docs/ASSET_REUSE_MATRIX.md)
 - [RTX 5090 压测报告](docs/RTX_5090_32G_QWEN4_BENCHMARK_REPORT.md)：历史实测记录，请先读开头的“阅读说明”

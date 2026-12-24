@@ -7,7 +7,6 @@ from vision_v3.semantic.decider import (
     Question,
     addressed_to_robot,
     deictic_target,
-    visual_relevance,
 )
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks, finish_text
 from vision_v3.semantic.service import UnifiedSemanticService
@@ -33,5 +32,4 @@ __all__ = [
     "deictic_target",
     "draw_marks",
     "finish_text",
-    "visual_relevance",
 ]

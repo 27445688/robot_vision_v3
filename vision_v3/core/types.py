@@ -251,6 +251,7 @@ class Person3D:
     body_box: Box | None
     confidence: float
     face: FaceObservation | None = None
+    face_box: Box | None = None  # where the face is in this very frame; None while it cannot be seen
     keypoints: Keypoints133 | None = None
     reid_embedding: np.ndarray | None = None
     position_3d: Vec3 | None = None
@@ -305,6 +306,14 @@ class WorldSnapshot:
     objects: list[Detection3D] = field(default_factory=list)
     depth_map_m: np.ndarray | None = None
     timings_ms: dict[str, float] = field(default_factory=dict)
+    arrived_ms: int = 0  # when V3 received the frame, on the session's own clock
+    sharpness: float = 0.0  # higher means less blur; only comparable between frames of one camera
+    attention: Any = None  # the AttentionDecision made on this frame
+
+    def pixel_box(self, box: Box | None) -> dict[str, int] | None:
+        """``box`` cut to the frame, in the whole pixels that are sent to other systems."""
+        clipped = box.clipped(self.frame.width, self.frame.height) if box is not None else None
+        return clipped.to_int() if clipped is not None and clipped.is_valid() else None
 
     def find_person(self, person_id: str) -> Person3D | None:
         return next((p for p in self.people if p.person_id == person_id), None)

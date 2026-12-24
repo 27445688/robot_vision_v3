@@ -1,16 +1,13 @@
-"""Source-clock-aligned async/thread-safe FrameRing (inspired by Freefall's FrameRing).
+"""The last seconds of one robot's frames, so a question can be answered with the frame it was about.
 
-Solves a critical robotics bug: when the robot turns its head or receives an ASR
-utterance at ``after_device_ts_ms``, slow VLM / verification consumers MUST wait
-for a frame physically captured AFTER that timestamp (and after head motion settles),
-never evaluating stale frames still draining through the network.
+A finished sentence reaches V3 roughly a second after the user stopped talking. By then the cup they
+asked about may be back on the table, so the frame worth looking at lies several seconds back.
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from collections import deque
 from typing import Callable, Generic, TypeVar
 
@@ -20,36 +17,38 @@ T = TypeVar("T", bound=WorldSnapshot)
 
 
 class FrameRing(Generic[T]):
-    """Bounded per-robot ring of WorldSnapshots with async predicate wakeups."""
+    """Snapshots of the last ``keep_ms``, thinned to one per ``min_gap_ms``; the newest is always kept.
 
-    def __init__(self, maxlen: int = 32) -> None:
+    Every snapshot holds a full camera image, so thinning is what makes ten seconds affordable.
+    """
+
+    def __init__(self, *, keep_ms: int = 10_000, min_gap_ms: int = 200) -> None:
+        self._keep_ms = keep_ms
+        self._min_gap_ms = min_gap_ms
         self._lock = threading.Lock()
-        self._items: deque[T] = deque(maxlen=max(2, int(maxlen)))
+        self._items: deque[T] = deque()
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[T], Callable[[T], bool]]] = []
-        self._dropped = 0
         self._total = 0
 
     def push(self, snapshot: T) -> None:
         ready: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[T]]] = []
         with self._lock:
-            if len(self._items) == self._items.maxlen:
-                self._dropped += 1
-            self._items.append(snapshot)
+            items = self._items
+            if len(items) >= 2 and items[-1].arrived_ms - items[-2].arrived_ms < self._min_gap_ms:
+                items.pop()
+            items.append(snapshot)
+            while snapshot.arrived_ms - items[0].arrived_ms > self._keep_ms:
+                items.popleft()
             self._total += 1
-            remaining = []
+            waiting = []
             for loop, fut, predicate in self._waiters:
                 if fut.done():
                     continue
-                matched = False
-                try:
-                    matched = bool(predicate(snapshot))
-                except Exception:
-                    matched = False
-                if matched:
+                if predicate(snapshot):
                     ready.append((loop, fut))
                 else:
-                    remaining.append((loop, fut, predicate))
-            self._waiters = remaining
+                    waiting.append((loop, fut, predicate))
+            self._waiters = waiting
         for loop, fut in ready:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(_resolve_future, fut, snapshot)
@@ -58,32 +57,18 @@ class FrameRing(Generic[T]):
         with self._lock:
             return self._items[-1] if self._items else None
 
+    def between(self, start_ms: int, end_ms: int) -> list[T]:
+        """Kept snapshots that arrived in this period, oldest first."""
+        with self._lock:
+            return [item for item in self._items if start_ms <= item.arrived_ms <= end_ms]
+
     def get_by_frame_id(self, frame_id: int) -> T | None:
         """Return the newest buffered snapshot matching ``frame_id``, if still in the ring."""
         with self._lock:
-            for item in reversed(self._items):
-                if item.frame.frame_id == frame_id:
-                    return item
-        return None
+            return next((item for item in reversed(self._items) if item.frame.frame_id == frame_id), None)
 
-    def shows_after(self, min_device_ts_ms: int, *, require_head_still: bool = False) -> T | None:
-        """Return newest snapshot captured at or after ``min_device_ts_ms``."""
-        with self._lock:
-            for item in reversed(self._items):
-                if item.frame.device_ts_ms < min_device_ts_ms:
-                    break
-                if require_head_still and item.frame.head_moving:
-                    continue
-                return item
-        return None
-
-    async def wait_for(
-        self,
-        predicate: Callable[[T], bool],
-        *,
-        timeout_s: float = 1.0,
-    ) -> T | None:
-        """Return immediately if an existing buffered item satisfies ``predicate`` or await arrival."""
+    async def wait_for(self, predicate: Callable[[T], bool], *, timeout_s: float = 1.0) -> T | None:
+        """The newest snapshot that satisfies ``predicate``, waiting for it to arrive if necessary."""
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[T] = loop.create_future()
         with self._lock:
@@ -98,26 +83,11 @@ class FrameRing(Generic[T]):
                 self._waiters = [w for w in self._waiters if w[1] is not fut]
             return None
 
-    async def wait_after(
-        self,
-        min_device_ts_ms: int,
-        *,
-        require_head_still: bool = True,
-        timeout_s: float = 0.6,
-    ) -> T | None:
-        """Await the first snapshot whose embedded capture clock is >= ``min_device_ts_ms``."""
-        return await self.wait_for(
-            lambda snap: snap.frame.device_ts_ms >= min_device_ts_ms
-            and (not require_head_still or not snap.frame.head_moving),
-            timeout_s=timeout_s,
-        )
-
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {
                 "buffered": len(self._items),
                 "total": self._total,
-                "dropped": self._dropped,
                 "latest_device_ts_ms": self._items[-1].frame.device_ts_ms if self._items else 0,
             }
 

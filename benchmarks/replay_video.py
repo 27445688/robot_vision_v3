@@ -200,6 +200,7 @@ def _load_asr_script(path: Path | None) -> list[dict[str, Any]]:
                     "t_s": float(obj["t_s"]),
                     "text": str(obj.get("text", "")),
                     "utterance_id": str(obj.get("utterance_id") or f"script_utt_{idx}"),
+                    "speech_s": float(obj["speech_s"]) if obj.get("speech_s") is not None else None,
                     "doa_deg": float(obj["doa_deg"]) if obj.get("doa_deg") is not None else None,
                     "doa_confidence": float(obj.get("doa_confidence", 0.9)),
                     "fired": False,
@@ -252,8 +253,8 @@ def _draw_annotated_frame(
         if p.body_box is not None:
             b = p.body_box.to_int()
             cv2.rectangle(canvas, (b["x1"], b["y1"]), (b["x2"], b["y2"]), color, thickness)
-        if p.face is not None:
-            fb = p.face.box.to_int()
+        if p.face_box is not None:
+            fb = p.face_box.to_int()
             cv2.rectangle(canvas, (fb["x1"], fb["y1"]), (fb["x2"], fb["y2"]), (255, 100, 255), 1)
         if p.keypoints is not None:
             body = p.keypoints.body
@@ -271,10 +272,12 @@ def _draw_annotated_frame(
     hud_h = max(32, int(round(h * 0.055)))
     draw.rectangle([0, 0, w, hud_h], fill=(15, 20, 28, 195))
     target_lbl = gaze_cmd.target_name or gaze_cmd.target_person_id or "-"
+    box = gaze_cmd.face_box or gaze_cmd.body_box
+    where = f"({(box.x1 + box.x2) // 2},{(box.y1 + box.y2) // 2})" if box is not None else "-"
     hud_text = (
         f"T={_fmt_ts(t_s)}  Frame#{snapshot.frame.frame_id}  "
         f"Mode={gaze_cmd.mode}/{gaze_cmd.state}  Target={target_lbl}  "
-        f"Yaw={gaze_cmd.target_yaw_deg if gaze_cmd.target_yaw_deg is not None else '-'}°  "
+        f"At={where}  "
         f"People={len(snapshot.people)}"
     )
     draw.text((10, max(4, (hud_h - 18) // 2)), hud_text, fill=(240, 248, 255, 255), font=font_sm)
@@ -543,7 +546,9 @@ async def run_video_replay(
             raw_idx = 0
             proc_idx = 0
             next_sample_t_s = 0.0
-            base_device_ts_ms = 2000  # >= min_event_interval_ms so initial scene triggers cleanly
+            base_device_ts_ms = 2000
+            device_ts_ms = base_device_ts_ms
+            sess.clock_ms = lambda: device_ts_ms  # frames and speech share the video's time, not the wall clock
             font_sm: Any = None
             font_md: Any = None
 
@@ -719,7 +724,8 @@ async def run_video_replay(
                                 utterance_id=ev["utterance_id"],
                                 text=ev["text"],
                                 is_final=True,
-                                ts_ms=device_ts_ms + 10,
+                                speech_started_ago_ms=None if ev["speech_s"] is None else round(ev["speech_s"] * 1000),
+                                speech_ended_ago_ms=None if ev["speech_s"] is None else 0,
                             )
                         )
                         if asr_fb is not None:
@@ -864,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-frames", type=int, default=0, help="Cap total replayed frames (0 = entire video)")
     p.add_argument("--resize-max-edge", type=int, default=0, help="Optional max-edge cap (0 = keep native resolution)")
     p.add_argument("--register", action="append", default=[], help="Register face into gallery: Name=path/to/face.jpg")
-    p.add_argument("--asr-script", type=Path, default=None, help="Optional JSONL of timed ASR/DOA events")
+    p.add_argument("--asr-script", type=Path, default=None, help="Optional JSONL of finished sentences: t_s, text, optional speech_s (seconds of talking up to t_s), doa_deg")
     p.add_argument("--output-dir", type=Path, default=None)
     p.add_argument("--no-annotate", action="store_true", help="Skip generating annotated overlay MP4")
     p.add_argument("--async-semantic", action="store_true", help="Keep server async_frame_semantic instead of forcing sync capture")

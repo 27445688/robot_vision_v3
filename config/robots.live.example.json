@@ -1,0 +1,11 @@
+{
+  "robots": {
+    "annie-a": {
+      "live_camera": {
+        "room": "你的LiveKit房间名",
+        "source": "camera-a",
+        "max_fps": 15.0
+      }
+    }
+  }
+}

@@ -84,24 +84,10 @@ def deictic_target(options: list[str]) -> Question:
     )
 
 
-def visual_relevance() -> Question:
-    return Question(
-        name="visual_relevance",
-        kind="predicate",
-        instructions="Does answering this utterance require inspecting the live camera frame?",
-    )
-
-
 class HybridSocialDecider:
     """Sub-millisecond multimodal decider fusing 3D facing, lip motion, DOA, and ASR text."""
 
     name = "hybrid_social_decider"
-
-    def __init__(self, visual_keywords: list[str] | None = None) -> None:
-        self.visual_keywords = list(
-            visual_keywords
-            or ["看", "这个", "那个", "手里", "拿", "桌", "穿", "衣服", "表情", "谁", "左边", "右边", "颜色", "字", "好看"]
-        )
 
     async def decide(
         self,
@@ -118,17 +104,6 @@ class HybridSocialDecider:
             t0 = time.perf_counter()
             if q.name == "addressed_to_robot":
                 prob = self._eval_addressed(text, active_speaker, snapshot)
-                answers.append(
-                    Answer(
-                        name=q.name,
-                        kind="predicate",
-                        probability=prob,
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
-                        backend=self.name,
-                    )
-                )
-            elif q.name == "visual_relevance":
-                prob = self._eval_visual_relevance(text, active_speaker)
                 answers.append(
                     Answer(
                         name=q.name,
@@ -187,13 +162,6 @@ class HybridSocialDecider:
         if snapshot is not None and len(snapshot.people) >= 2 and speaker is not None and not speaker.facing_robot:
             prob -= 0.30
         return max(0.02, min(0.99, round(prob, 4)))
-
-    def _eval_visual_relevance(self, text: str, speaker: Person3D | None) -> float:
-        hits = sum(1 for kw in self.visual_keywords if kw in text)
-        prob = 0.15 + min(0.75, hits * 0.30)
-        if speaker is not None and (speaker.held_objects or "pointing" in speaker.gestures):
-            prob = max(prob, 0.78)
-        return max(0.05, min(0.99, round(prob, 4)))
 
     def _eval_deictic(
         self,

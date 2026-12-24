@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from vision_v3.attention.engine import AttentionDecision
@@ -14,13 +15,7 @@ from vision_v3.contracts.messages import (
     VisionFeedback,
 )
 from vision_v3.core.types import Person3D, WorldSnapshot
-from vision_v3.semantic.decider import (
-    Decider,
-    HybridSocialDecider,
-    addressed_to_robot,
-    deictic_target,
-    visual_relevance,
-)
+from vision_v3.semantic.decider import Decider, HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks, finish_text
 from vision_v3.semantic.vlm_client import FakeVlmClient, OpenAICompatVlmClient, VlmClient
 
@@ -63,28 +58,42 @@ def _has_clear_face_for_emotion(person: Person3D | None) -> bool:
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class Exchange:
+    """What the user said last and what was seen then, so "那这个呢" still makes sense."""
+
+    text: str
+    answer: str
+    seconds_ago: int
+
+
 # Fixed static system prompt maximizes KV-cache prefix reuse across all robots!
 SYSTEM_PROMPT_V3 = (
-    "你是桌面社交陪伴机器人的视觉语义与表情分析引擎。画面中人物可能带有紫色编号框 P1、P2 等。"
+    "你是桌面社交陪伴机器人的视觉语义与表情分析引擎。你写下看到的事实，由另一个对话模型用它自己的口吻说出来。"
+    "画面中人物可能带有紫色编号框 P1、P2 等，编号框是后加的标注，不要描述它。"
     "请严格输出单行紧凑 JSON 对象（不要换行、不要缩进、不要 Markdown 代码块），仅包含四个字段："
-    "semantic_answer（30字内精准中文回答，回答用户提问、挥手、快速走过或表情变化；凡提及画面中带框人物，包括回答第一人称提问时，首次提及必须标注【数字】，如【1】）、"
-    "scene_summary（25字内简洁中文场景与人物摘要，涉及带框人物同样标注【数字】）、"
+    "semantic_answer（30字内精准中文回答：直接回答用户刚才的话；用户的话与画面无关时填空字符串；没有用户的话时，用一句话说明刚发生的变化）、"
+    "scene_summary（60到100字中文画面描述：每个人的位置、衣着、动作和手里的东西，再写主要物品和环境，用第三人称）、"
     "emotion（当前主互动者情绪，仅限 happy/neutral/curious/surprised/sad/confused/tired 之一）、"
     "person_emotions（对象，键为画面全部人物编号如 P1、P2，值为对应情绪词）。"
+    "以上两段文字写到带框人物时，先写位置或外貌，再紧跟【数字】，例如“左边穿黑衣服的人【1】”。"
     "情绪判断必须严格保守：只有正脸或半侧脸清晰可见且表情明确时才输出非 neutral 情绪；若人物远景模糊、侧身背对、被遮挡或看不清五官，一律输出 neutral，严禁猜测微笑或好奇。"
-    "严禁编造画面中不可见的信息。"
+    "只写看得见的，看不清就写看不清，严禁编造画面中不可见的信息。"
 )
 
 
-def summarize_person(person: Person3D, *, is_gaze_target: bool) -> PersonSummary3D:
+def summarize_person(
+    snapshot: WorldSnapshot, person: Person3D, *, is_gaze_target: bool, label: str | None = None
+) -> PersonSummary3D:
     return PersonSummary3D(
         person_id=person.person_id,
         name=person.name if person.identity_state == "identified" else None,
+        label=label,
         identity_state=person.identity_state,  # type: ignore[arg-type]
         distance_m=None if person.distance_m is None else round(person.distance_m, 3),
         depth_source=person.depth_source,  # type: ignore[arg-type]
-        azimuth_deg=person.body_azimuth_deg,
-        elevation_deg=person.body_elevation_deg,
+        face_box=snapshot.pixel_box(person.face_box),  # type: ignore[arg-type]
+        body_box=snapshot.pixel_box(person.body_box),  # type: ignore[arg-type]
         facing_robot=person.facing_robot,
         lip_speaking=person.lip_speaking,
         is_waving=person.is_waving,
@@ -114,6 +123,15 @@ class UnifiedSemanticService:
         else:
             self.client = OpenAICompatVlmClient(self.config)
         self.decider: Decider = decider or HybridSocialDecider()
+        self._background_running = 0
+
+    @property
+    def background_full(self) -> bool:
+        """True when background looks of all robots together already use their share of the model.
+
+        The rest stays free, so a question never queues behind somebody else's refresh.
+        """
+        return self._background_running >= max(1, self.config.max_concurrency - 2)
 
     async def health_check(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Delegate readiness preflight to the underlying VLM client when supported."""
@@ -146,6 +164,7 @@ class UnifiedSemanticService:
         directive: VisionDirective | None,
         active_speaker: Person3D | None,
         events: list[str],
+        previous: Exchange | None = None,
     ) -> str:
         mark_by_pid = {m.person_id: m for m in marks}
         lines: list[str] = []
@@ -174,6 +193,9 @@ class UnifiedSemanticService:
             mk = mark_by_pid.get(active_speaker.person_id)
             tag = f"P{mk.number}" if mk else active_speaker.person_id
             lines.append(f"当前锁定的说话人：{tag}（由声源定位与唇动联合确认）")
+        if previous is not None:
+            answer = f"，当时的回答是“{previous.answer}”" if previous.answer else ""
+            lines.append(f"上一句（{previous.seconds_ago}秒前）用户说“{previous.text}”{answer}")
         if directive and directive.question:
             lines.append(f"大脑定向提问：{directive.question}")
         if asr and asr.text.strip():
@@ -209,6 +231,29 @@ class UnifiedSemanticService:
         lines.append("请输出单行紧凑 JSON。")
         return "\n".join(lines)
 
+    @staticmethod
+    def _read_emotions(
+        structured: dict[str, Any], snapshot: WorldSnapshot, marks: list[Mark], partner: Person3D | None
+    ) -> tuple[str | None, dict[str, str]]:
+        """The conversation partner's emotion and everybody's, both only for faces that can be read."""
+
+        def read(value: Any, person: Person3D | None) -> str:
+            word = str(value).strip().lower()
+            return word if word in EMOTION_ZH and _has_clear_face_for_emotion(person) else "neutral"
+
+        per_person: dict[str, str] = {}
+        raw = structured.get("person_emotions")
+        if isinstance(raw, dict):
+            by_number = {str(m.number): m.person_id for m in marks}
+            for key, value in raw.items():
+                person_id = by_number.get(str(key).strip().removeprefix("P"))
+                if person_id is not None and value:
+                    per_person[person_id] = read(value, snapshot.find_person(person_id))
+        if partner is not None and partner.person_id in per_person:
+            return per_person[partner.person_id], per_person
+        overall = structured.get("emotion")
+        return (read(overall, partner) if overall else None), per_person
+
     async def analyze(
         self,
         snapshot: WorldSnapshot,
@@ -218,6 +263,27 @@ class UnifiedSemanticService:
         calibration: HostCalibrationConfig,
         asr: AsrEvent | None = None,
         directive: VisionDirective | None = None,
+        previous: Exchange | None = None,
+    ) -> VisionFeedback:
+        """Look at ``snapshot`` once and describe it. Never raises: a failed look says so."""
+        background = asr is None and directive is None
+        self._background_running += background
+        try:
+            return await self._analyze(
+                snapshot, attention, trigger=trigger, asr=asr, directive=directive, previous=previous
+            )
+        finally:
+            self._background_running -= background
+
+    async def _analyze(
+        self,
+        snapshot: WorldSnapshot,
+        attention: AttentionDecision,
+        *,
+        trigger: Literal["asr", "scene_change", "directive", "heartbeat"],
+        asr: AsrEvent | None,
+        directive: VisionDirective | None,
+        previous: Exchange | None,
     ) -> VisionFeedback:
         t0 = time.perf_counter()
         active_speaker = attention.active_speaker
@@ -232,7 +298,7 @@ class UnifiedSemanticService:
             if obj.label not in deictic_options:
                 deictic_options.append(obj.label)
 
-        questions = [addressed_to_robot(), visual_relevance()]
+        questions = [addressed_to_robot()]
         if deictic_options and asr is not None:
             questions.append(deictic_target(deictic_options))
         answers = await self.decider.decide(
@@ -244,9 +310,8 @@ class UnifiedSemanticService:
         ans_map = {a.name: a for a in answers}
         addressed_ans = ans_map.get("addressed_to_robot")
         deictic_ans = ans_map.get("deictic_target")
-        relevance_ans = ans_map.get("visual_relevance")
 
-        # Step 2: Single-call Set-of-Mark VLM (skip if pure non-visual ASR & low relevance)
+        # Step 2: Single-call Set-of-Mark VLM
         marks = choose_marks(
             snapshot.people,
             snapshot.frame.width,
@@ -254,89 +319,63 @@ class UnifiedSemanticService:
             limit=self.config.max_marks,
             only_identified=False,
         )
-        skip_vlm = (
-            trigger == "asr"
-            and relevance_ans is not None
-            and (relevance_ans.probability or 0.0) < 0.25
-            and not (directive and directive.action == "ask_vision")
-        )
+        labels = {m.person_id: m.label for m in marks}
         semantic_answer = ""
         scene_summary = ""
         emotion: str | None = None
         person_emotions: dict[str, str] = {}
         vlm_ms = 0.0
+        error: str | None = None
 
-        if not skip_vlm:
-            marked_image = draw_marks(snapshot.frame.left_bgr, marks) if self.config.privacy_mask_names else snapshot.frame.left_bgr
-            user_prompt = self._build_user_prompt(
-                snapshot,
-                marks,
-                asr=asr,
-                directive=directive,
-                active_speaker=active_speaker,
-                events=attention.events,
+        marked_image = draw_marks(snapshot.frame.left_bgr, marks) if self.config.privacy_mask_names else snapshot.frame.left_bgr
+        user_prompt = self._build_user_prompt(
+            snapshot,
+            marks,
+            asr=asr,
+            directive=directive,
+            active_speaker=active_speaker,
+            events=attention.events,
+            previous=previous,
+        )
+        try:
+            resp = await self.client.analyze(
+                marked_image,
+                system_prompt=SYSTEM_PROMPT_V3,
+                user_prompt=user_prompt,
+                timeout_s=self.config.timeout_s,
             )
-            try:
-                resp = await self.client.analyze(
-                    marked_image,
-                    system_prompt=SYSTEM_PROMPT_V3,
-                    user_prompt=user_prompt,
-                    timeout_s=self.config.timeout_s,
-                )
-                vlm_ms = resp.latency_ms
-                if resp.structured:
-                    raw_ans = str(resp.structured.get("semantic_answer") or "")
-                    raw_sum = str(resp.structured.get("scene_summary") or "")
-                    raw_emo = resp.structured.get("emotion")
-                    emotion = str(raw_emo) if raw_emo else None
-                    raw_pe = resp.structured.get("person_emotions")
-                    if isinstance(raw_pe, dict):
-                        mark_by_tag = {f"P{m.number}": m.person_id for m in marks}
-                        mark_by_num = {str(m.number): m.person_id for m in marks}
-                        for key, val in raw_pe.items():
-                            if not val:
-                                continue
-                            k = str(key).strip()
-                            pid = mark_by_tag.get(k) or mark_by_num.get(k)
-                            if pid is not None:
-                                emo_val = str(val).strip().lower()
-                                if emo_val not in EMOTION_ZH:
-                                    emo_val = "neutral"
-                                p_obj = snapshot.find_person(pid)
-                                if emo_val != "neutral" and not _has_clear_face_for_emotion(p_obj):
-                                    emo_val = "neutral"
-                                person_emotions[pid] = emo_val
-                    if emotion is not None:
-                        emo_top = emotion.strip().lower()
-                        if emo_top not in EMOTION_ZH:
-                            emo_top = "neutral"
-                        # Prevent hallucinated top-level emotion when nobody in frame has an observable face
-                        if (
-                            emo_top != "neutral"
-                            and asr is None
-                            and not any(_has_clear_face_for_emotion(p) for p in snapshot.people)
-                        ):
-                            emo_top = "neutral"
-                        emotion = emo_top
-                else:
-                    raw_ans = resp.text
-                    raw_sum = ""
-                bound_ans, _ = bind_names(raw_ans, marks)
-                bound_sum, _ = bind_names(raw_sum, marks)
-                semantic_answer = finish_text(bound_ans, max_chars=320)
-                scene_summary = finish_text(bound_sum, max_chars=160)
-            except Exception:
-                # Graceful perception-only degradation (never blocks Brain!)
-                scene_summary = _perception_fallback_summary(snapshot)
-                semantic_answer = scene_summary
-        else:
-            scene_summary = _perception_fallback_summary(snapshot)
+            vlm_ms = resp.latency_ms
+            if resp.structured:
+                raw_ans = str(resp.structured.get("semantic_answer") or "")
+                raw_sum = str(resp.structured.get("scene_summary") or "")
+                partner = active_speaker or (snapshot.find_person(gaze_id) if gaze_id else None)
+                emotion, person_emotions = self._read_emotions(resp.structured, snapshot, marks, partner)
+            elif resp.text.lstrip().startswith("{"):
+                raw_ans = raw_sum = ""
+                error = "bad_output"  # JSON cut off at max_tokens; its fragments are not an answer
+            else:
+                raw_ans, raw_sum = resp.text, ""
+            semantic_answer = finish_text(bind_names(raw_ans, marks)[0], max_chars=320)
+            scene_summary = finish_text(bind_names(raw_sum, marks)[0], max_chars=320)
+        except Exception as exc:
+            error = "timeout" if "timeout" in type(exc).__name__.lower() else "model_error"
+        if error is not None:
+            # Still say who is there, but never pass it off as an answer
+            scene_summary = _perception_fallback_summary(snapshot, labels)
 
         people_summary = [
-            summarize_person(p, is_gaze_target=(p.person_id == gaze_id)) for p in snapshot.people
+            summarize_person(
+                snapshot, p, is_gaze_target=(p.person_id == gaze_id), label=labels.get(p.person_id)
+            )
+            for p in snapshot.people
         ]
         speaker_summary = (
-            summarize_person(active_speaker, is_gaze_target=(active_speaker.person_id == gaze_id))
+            summarize_person(
+                snapshot,
+                active_speaker,
+                is_gaze_target=(active_speaker.person_id == gaze_id),
+                label=labels.get(active_speaker.person_id),
+            )
             if active_speaker is not None
             else None
         )
@@ -347,6 +386,8 @@ class UnifiedSemanticService:
             device_ts_ms=snapshot.frame.device_ts_ms,
             generated_ts_ms=int(time.time() * 1000),
             trigger=trigger,
+            status="ok" if error is None else "failed",
+            error=error,  # type: ignore[arg-type]
             utterance_id=asr.utterance_id if asr else None,
             request_id=directive.request_id if directive else None,
             active_speaker=speaker_summary,
@@ -362,12 +403,11 @@ class UnifiedSemanticService:
         )
 
 
-def _perception_fallback_summary(snapshot: WorldSnapshot) -> str:
+def _perception_fallback_summary(snapshot: WorldSnapshot, labels: dict[str, str]) -> str:
     if not snapshot.people:
         return "当前画面中无人。"
     parts: list[str] = []
     for p in snapshot.people[:4]:
-        who = p.name if (p.name and p.identity_state == "identified") else p.person_id
         dist = f"约{p.distance_m:.1f}米" if p.distance_m is not None else ""
-        parts.append(f"{who}{dist}")
+        parts.append(f"{labels.get(p.person_id, '一个人')}{dist}")
     return f"画面中有{len(snapshot.people)}人：" + "、".join(parts) + "。"

@@ -17,6 +17,7 @@ from vision_v3.contracts.messages import (
     AsrEvent,
     EmbeddedTelemetry,
     GazeTargetCommand,
+    PersonInFrame,
     VisionDirective,
 )
 from vision_v3.core.types import Person3D, WorldSnapshot
@@ -100,6 +101,11 @@ class MultiPersonAttentionEngine:
                 target_person_id=directive.target_person_id,
                 expires_at_ms=directive.ts_ms + ttl,
             )
+
+    def mark_speaker(self, person_id: str, *, now_ms: int, hold_ms: int) -> None:
+        """Keep following whoever just said something, as after any other detected speech."""
+        self._speaker_id = person_id
+        self._speaker_hold_until_ms = now_ms + hold_ms
 
     def _person_azimuth_for_doa(self, person: Person3D) -> float | None:
         if self.profile.mic_mount == "head":
@@ -306,7 +312,13 @@ class MultiPersonAttentionEngine:
         *,
         calibration: HostCalibrationConfig,
         ttl_ms: int = 500,
+        detect_events: bool = True,
     ) -> AttentionDecision:
+        """Decide whom to follow on this frame.
+
+        Pass ``detect_events=False`` to re-evaluate a frame that was already stepped, e.g. for a
+        directive: counting it twice would confirm or swallow events that need several frames.
+        """
         now_ms = snapshot.frame.device_ts_ms
         st = calibration.stereo
         att = calibration.attention
@@ -342,13 +354,16 @@ class MultiPersonAttentionEngine:
                 self._speaker_id = best_p.person_id
                 self._speaker_hold_until_ms = now_ms + att.speaker_post_dwell_ms
 
-        events, newcomers = self._detect_events(
-            valid_people,
-            active_speaker,
-            calibration,
-            now_ms=now_ms,
-            frame_height=snapshot.frame.height,
-        )
+        events: list[str] = []
+        newcomers: list[Person3D] = []
+        if detect_events:
+            events, newcomers = self._detect_events(
+                valid_people,
+                active_speaker,
+                calibration,
+                now_ms=now_ms,
+                frame_height=snapshot.frame.height,
+            )
 
         # --- 6-State Social Attention Arbitration ---
         chosen: Person3D | None = None
@@ -522,9 +537,21 @@ class MultiPersonAttentionEngine:
             state=state,  # type: ignore[arg-type]
             target_person_id=chosen.person_id if chosen else None,
             target_name=chosen.name if (chosen and chosen.identity_state == "identified") else None,
-            target_yaw_deg=chosen.body_azimuth_deg if chosen else None,
-            target_pitch_deg=chosen.body_elevation_deg if chosen else None,
+            frame_width=snapshot.frame.width,
+            frame_height=snapshot.frame.height,
+            face_box=snapshot.pixel_box(chosen.face_box) if chosen else None,
+            body_box=snapshot.pixel_box(chosen.body_box) if chosen else None,
             distance_m=round(chosen.distance_m, 3) if (chosen and chosen.distance_m is not None) else None,
+            people=[
+                PersonInFrame(
+                    person_id=p.person_id,
+                    name=p.name if p.identity_state == "identified" else None,
+                    face_box=snapshot.pixel_box(p.face_box),
+                    body_box=snapshot.pixel_box(p.body_box),
+                    distance_m=round(p.distance_m, 3) if p.distance_m is not None else None,
+                )
+                for p in snapshot.people
+            ],
             confidence=(
                 round(speaker_scores.get(chosen.person_id, chosen.confidence), 3)
                 if chosen

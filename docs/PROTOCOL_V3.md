@@ -8,8 +8,8 @@
 
 | 通道 | 地址 | 用途 |
 | :--- | :--- | :--- |
-| 机器人 WebSocket | `/ws/v3/robot/{robot_id}` | 上传画面和遥测，接收注视目标 |
-| 大脑 WebSocket | `/ws/v3/brain/{robot_id}` | 发送语音文本和指令，接收视觉反馈 |
+| 机器人 WebSocket | `/ws/v3/robot/{robot_id}` | 接收人物和人脸坐标；画面不走 LiveKit 时，也在这里上传 |
+| 大脑 WebSocket | `/ws/v3/brain/{robot_id}` | 发送语音文本和指令，接收画面描述和情绪 |
 | HTTP | `/api/v3/*` | 调试、管理，或不便使用长连接的场景 |
 
 默认端口 8780。Python 端可直接使用 `edge_sender`（机器人）和 `brain_sdk`（大脑），两者都带断线重连和心跳。
@@ -22,13 +22,15 @@
 
 ## 2. 公共约定
 
-- **偏航 `yaw_deg` / `azimuth_deg`**：0° 为机器人正前方，**左正右负**，范围 ±180°。
-- **俯仰 `pitch_deg` / `elevation_deg`**：0° 为水平，**上正下负**，范围 ±90°。
+- **坐标**：所有输出的框都是画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，双目时指左目画面。V3 不输出转头角度。
+- **上传的角度**：`neck_yaw_deg`、`doa_deg` 以机器人正前方为 0°，**左正右负**；`neck_pitch_deg` **上正下负**。
 - **距离 `distance_m`**：沿相机光轴的深度，单位米。`depth_source` 说明来源：`stereo` 是双目深度，`mono_prior` 是单目按人体尺寸估计，`none` 表示没有距离。
-- **时间戳**：Unix 毫秒。机器人的 `device_ts_ms` 与大脑的 `ts_ms` 会直接比较，**三端必须对时（如 NTP）**。
+- **时间**：语音、指令和遥测都按到达 V3 的时刻计时，**各端时钟不需要同步**。请求里的 `ts_ms` 可以省略。
 - **`liveness_ok`**：`false` 表示判定为照片或屏幕。`true` 不等于检测通过，单目模式下始终为 `true`。
 
 ## 3. 机器人通道
+
+画面由 V3 从 LiveKit 取时，机器人只需连上这个通道接收坐标，不用上传任何东西。
 
 ### 上行
 
@@ -81,8 +83,8 @@
 
 | `type` | 时机 | 主要字段 |
 | :--- | :--- | :--- |
-| `gaze_target` | 每处理完一帧 | `gaze_target`、`compat_v2`、`clock`、`dropped_frames`（累计丢帧） |
-| `gaze_target`，带 `"source": "directive"` | 大脑或 HTTP 下达注视指令后立即推送 | `gaze_target` |
+| `gaze_target` | 每处理完一帧，无论画面从哪里来 | `gaze_target`、`compat_v2`；画面由本连接上传时另有 `clock`、`dropped_frames`（累计丢帧） |
+| `gaze_target`，带 `"source": "directive"` | 大脑或 HTTP 指定跟踪对象后立即推送 | `gaze_target` |
 | `vision_feedback` | 每次分析完成 | `source`、`feedback`、`compat_v2` |
 | `error` | 单条消息处理失败，连接保持 | `code`、`detail` |
 
@@ -101,17 +103,18 @@
     "utterance_id": "utt_20261216_001",
     "text": "你觉得我手里这个新杯子好看吗？",
     "is_final": true,
-    "ts_ms": 1792000000777,
+    "speech_started_ago_ms": 2900,
+    "speech_ended_ago_ms": 210,
     "speaker_name": "张三",
     "speaker_confidence": 0.88
   }
 }
 ```
 
-- **完整句（`is_final: true`）一定会处理**；重复发送同一 `utterance_id` 的完整句会被忽略。
-- **中间结果（`is_final: false`）可选**：含“看、这个、手里”等视觉关键词时，每句话最多提前分析一次，用来缩短等待。
-- 因此同一 `utterance_id` 最多收到两条 `vision_feedback`，**以后到的为准**。完整句被受理后，不会再发出中间结果的回答。
-- 没有产生回答的消息会收到 `{"type": "asr_ack", "triggered": false}`。
+- **每个完整句看一次图**，结果是一条带同样 `utterance_id` 的 `vision_feedback`。中间结果（`is_final: false`）可以不发，发了也不会触发看图。
+- `speech_started_ago_ms` / `speech_ended_ago_ms`：发送这一刻，距离识别器报告“开始说话”“说完”过去了多少毫秒。V3 据此选用户说话时的画面。没有就不填，V3 会用最近 2 秒的画面。
+- `speaker_name`：声纹认出的姓名，可选，用来判断画面里谁在说话。
+- **不会有结果时**回复 `{"type": "asr_ack", "utterance_id": "…", "triggered": false}`：被更新的提问取代、重复发送、不足 2 个字，或者是中间结果。
 
 **指令**
 
@@ -122,19 +125,30 @@
     "request_id": "req_42",
     "action": "look_at",
     "target_name": "张三",
-    "ttl_ms": 5000,
-    "ts_ms": 1792000001000
+    "ttl_ms": 5000
   }
 }
 ```
 
 | `action` | 作用 |
 | :--- | :--- |
-| `look_at` | 看向 `target_person_id` 或 `target_name`，从 `ts_ms` 起 `ttl_ms` 后过期（默认 8000） |
-| `ask_vision` | 就当前画面提问，问题放在 `question` |
-| `release_gaze` / `cancel_directive` | 取消当前的注视指令 |
+| `look_at` | 改为跟踪 `target_person_id` 或 `target_name`，`ttl_ms` 后过期（默认 8000） |
+| `ask_vision` | 就画面提问，问题放在 `question`。刚转过头时加 `"fresh_frame": true`，只用收到请求之后的新画面 |
+| `release_gaze` / `cancel_directive` | 取消指定的跟踪对象 |
 
-每条指令都会回复 `directive_result`，`ask_vision` 的分析结果就在其中的 `result.feedback`，不会再单独推送给发起方。
+每条指令都会回复 `directive_result`：
+
+```json
+{
+  "type": "directive_result",
+  "robot_id": "robot_a",
+  "result": {"ok": true, "request_id": "req_42", "action": "ask_vision", "feedback": {}}
+}
+```
+
+`ask_vision` 的结果在 `result.feedback`，格式与 `vision_feedback` 的 `feedback` 相同，不会再单独推送给发起方。`ok` 为 `false` 时，`result.error` 是 `superseded`（被更新的提问取代），或与 `feedback.error` 相同。
+
+**每台机器人同一时刻只看一次图。** 新的完整句或 `ask_vision` 会取消还没看完的那次。
 
 另外支持 `get_state`（回复 `session_state`）和 `ping`。
 
@@ -142,13 +156,13 @@
 
 | `type` | 时机 |
 | :--- | :--- |
-| `vision_feedback` | 每次分析完成，无论由画面、语音还是对方的指令触发 |
-| `gaze_summary` | 注视目标、状态、人数或事件变化时立即推送，其余按 `gaze_summary_hz` 推送；内容是注视目标加每个人的简要状态 |
+| `vision_feedback` | 每次看图结束，无论由画面、语音还是对方的指令触发 |
+| `gaze_summary` | 跟踪对象、状态、人数或事件变化时立即推送，其余按 `gaze_summary_hz` 推送；内容是跟踪对象加每个人的简要状态 |
 | `session_state` / `directive_result` / `asr_ack` / `pong` / `error` | 对应请求的回复 |
 
 ## 5. 输出报文
 
-### 注视目标 `gaze_target`
+### 跟踪对象和坐标 `gaze_target`
 
 ```json
 {
@@ -162,18 +176,31 @@
   "state": "tracking",
   "target_person_id": "person_1",
   "target_name": "张三",
-  "target_yaw_deg": 16.54,
-  "target_pitch_deg": -5.26,
+  "frame_width": 1280,
+  "frame_height": 720,
+  "face_box": {"x1": 579, "y1": 146, "x2": 701, "y2": 280},
+  "body_box": {"x1": 400, "y1": 100, "x2": 880, "y2": 700},
   "distance_m": 1.253,
+  "people": [
+    {
+      "person_id": "person_1",
+      "name": "张三",
+      "face_box": {"x1": 579, "y1": 146, "x2": 701, "y2": 280},
+      "body_box": {"x1": 400, "y1": 100, "x2": 880, "y2": 700},
+      "distance_m": 1.253
+    }
+  ],
   "confidence": 0.94,
   "reason": "active_speaker_doa_lip_locked",
   "request_id": null
 }
 ```
 
-- `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，含义见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
+- `target_person_id` 是正在跟踪的人，`face_box` 和 `body_box` 是他在这一帧里的坐标。`people` 列出画面里的所有人。
+- `face_box` 为 `null` 表示这一帧看不到脸，例如背对镜头，此时可以改用 `body_box`。
+- `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，说明为什么跟踪这个人，见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
 - `state`：`tracking` 正常跟踪；`waiting` 指令的目标不在画面里；`idle` 没有目标，由机器人自行播放待机动作。
-- 超过 `expires_at_ms` 还没收到新的 `gaze_target` 时，机器人应停止跟随。
+- `ts_ms` 是这一帧的时间，`expires_at_ms` 比它晚 500 ms。500 ms 没收到新消息时，机器人应停止跟随。
 
 ### 视觉反馈 `vision_feedback`
 
@@ -188,16 +215,19 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
   "device_ts_ms": 1792000000737,
   "generated_ts_ms": 1792000001420,
   "trigger": "asr",
+  "status": "ok",
+  "error": null,
   "utterance_id": "utt_20261216_001",
   "request_id": null,
   "active_speaker": {
     "person_id": "person_1",
     "name": "张三",
+    "label": "张三",
     "identity_state": "identified",
     "distance_m": 1.253,
     "depth_source": "mono_prior",
-    "azimuth_deg": 16.54,
-    "elevation_deg": -5.26,
+    "face_box": {"x1": 579, "y1": 146, "x2": 701, "y2": 280},
+    "body_box": {"x1": 400, "y1": 100, "x2": 880, "y2": 700},
     "facing_robot": true,
     "lip_speaking": true,
     "is_waving": false,
@@ -209,8 +239,8 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
   },
   "addressed_to_robot": {"name": "addressed_to_robot", "kind": "predicate", "probability": 0.99},
   "deictic_target": {"name": "deictic_target", "kind": "choice", "choice": "person_1:cup", "probability": 0.5},
-  "semantic_answer": "（张三）正面向机器人微笑，手里拿着一个浅蓝色陶瓷杯。",
-  "scene_summary": "桌面近处有一位互动者，桌面上放着水杯。",
+  "semantic_answer": "杯子是浅蓝色的，杯身有白色条纹。",
+  "scene_summary": "中间穿黑衣服的人（张三）坐在桌前，右手举着一个浅蓝色陶瓷杯，正对镜头微笑。桌上有一台笔记本电脑和一本书，背景是书架。",
   "emotion": "happy",
   "person_emotions": {"person_1": "happy"},
   "people": [],
@@ -219,10 +249,14 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 }
 ```
 
-- `trigger`：`asr`、`directive`、`scene_change`、`heartbeat`。
+- `status`：`ok` 或 `failed`。失败时 `error` 是 `no_frame`（3 秒内没有画面）、`timeout`、`model_error` 或 `bad_output`（输出不完整），`semantic_answer` 为空，`scene_summary` 只有“画面中有1人：张三约1.3米。”这类感知摘要，没有画面时为空。
+- `trigger`：`asr`、`directive`、`scene_change`、`heartbeat`，含义见[架构文档第 6 节](ARCHITECTURE_V3.md#6-慢层什么时候看图semantictriggerpysessionlook_slotpy)。
+- `semantic_answer`：对用户这句话的直接回答，30 字以内；这句话与画面无关时为空。没人提问时，是一句话说明刚发生的变化。
+- `scene_summary`：60–100 字的画面描述，写的是事实，由大脑用自己的口吻说出来。
+- `emotion`：正在对话的那个人的情绪；`person_emotions` 是每个人的情绪。取值为 `happy`、`neutral`、`curious`、`surprised`、`sad`、`confused`、`tired`，看不清脸时为 `neutral`。
+- `label`：描述里怎么称呼这个人。认识的写姓名，不认识的写位置，例如“左边的人”“左边第二个人”。
 - `people` 与 `active_speaker` 结构相同，列出画面中的所有人，示例中从略。
 - `addressed_to_robot` 和 `deictic_target` 的 `probability` 是规则打分，不是校准过的概率。
-- 语句与画面无关时不调用大模型：`semantic_answer` 为空，`scene_summary` 是“画面中有1人：张三约1.3米。”这类感知摘要。大模型不可用时，两个字段都是感知摘要。这两种情况下 `emotion` 都是 `null`。
 
 ### 事件 `events`
 
@@ -231,6 +265,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 | 事件 | 含义 |
 | :--- | :--- |
 | `person_entered` / `person_left` | 进入 / 离开 |
+| `person_passing:…:moving_left` | 快速走过，`moving_left` / `moving_right` 是画面里的方向 |
 | `speaker_changed` | 说话人变为此人 |
 | `person_waving` / `hand_raised` | 正在挥手 / 正举着手 |
 | `object_presented:…:cup` | 手里拿着某物 |
@@ -268,5 +303,5 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 
 `compat_v2.enabled=true`（默认）时，V3 会同步输出 v2 报文，机器人和大脑可以各自安排迁移时间：
 
-- 每帧的 `gaze_target` 消息在 `compat_v2` 中附带 `vision_people`（`vision.people`）、`legacy_face` 和 `legacy_gesture`（`vision.perception`）。
+- 每帧的 `gaze_target` 消息在 `compat_v2` 中附带 `vision_people`（`vision.people`，含每个人的 `bbox` 和 `face_bbox`）、`legacy_face` 和 `legacy_gesture`（`vision.perception`）。
 - 每条 `vision_feedback` 在 `compat_v2` 中附带 `visualllm_v2`，其中 `facts` 会裁剪到 1100 字节以内。

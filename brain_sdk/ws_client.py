@@ -327,9 +327,16 @@ class BrainVisionWsClient:
         utterance_id: str | None = None,
         is_final: bool = True,
         ts_ms: int | None = None,
-        speaker_id: str | None = None,
-        confidence: float | None = None,
+        speech_started_ago_ms: int | None = None,
+        speech_ended_ago_ms: int | None = None,
+        speaker_name: str | None = None,
+        speaker_confidence: float | None = None,
     ) -> str:
+        """Send what the user said; the ``vision_feedback`` for it carries the same ``utterance_id``.
+
+        ``speech_*_ago_ms``: how long ago the user started / finished talking. V3 then looks at a
+        frame from while they were talking instead of a guess.
+        """
         utt_id = utterance_id or f"utt_{uuid.uuid4().hex[:10]}"
         event = AsrEvent(
             robot_id=self.robot_id,
@@ -337,8 +344,10 @@ class BrainVisionWsClient:
             text=text,
             is_final=is_final,
             ts_ms=ts_ms if ts_ms is not None else int(time.time() * 1000),
-            speaker_id=speaker_id,
-            confidence=confidence,
+            speech_started_ago_ms=speech_started_ago_ms,
+            speech_ended_ago_ms=speech_ended_ago_ms,
+            speaker_name=speaker_name,
+            speaker_confidence=speaker_confidence,
         )
         await self._send_json({"type": "asr", "payload": event.model_dump()})
         return utt_id
@@ -367,7 +376,6 @@ class BrainVisionWsClient:
         *,
         target_name: str | None = None,
         target_person_id: str | None = None,
-        target_azimuth_deg: float | None = None,
         ttl_ms: int | None = None,
         request_id: str | None = None,
         wait_timeout_s: float | None = None,
@@ -378,7 +386,6 @@ class BrainVisionWsClient:
             action="look_at",
             target_name=target_name,
             target_person_id=target_person_id,
-            target_azimuth_deg=target_azimuth_deg,
             ttl_ms=ttl_ms,
             ts_ms=int(time.time() * 1000),
         )
@@ -388,14 +395,18 @@ class BrainVisionWsClient:
         self,
         question: str,
         *,
+        fresh_frame: bool = False,
         request_id: str | None = None,
         wait_timeout_s: float | None = None,
     ) -> dict[str, Any] | None:
+        """Ask about the picture. ``fresh_frame``: only use one captured after this request, e.g.
+        because the robot has just turned its head."""
         directive = VisionDirective(
             robot_id=self.robot_id,
             request_id=request_id or f"ask_{uuid.uuid4().hex[:10]}",
             action="ask_vision",
             question=question,
+            fresh_frame=fresh_frame,
             ts_ms=int(time.time() * 1000),
         )
         return await self.send_directive(directive, wait_timeout_s=wait_timeout_s)

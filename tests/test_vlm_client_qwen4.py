@@ -110,7 +110,7 @@ def test_5090_qwen4_config_strict_validation() -> None:
     assert cfg.semantic_vlm.model == "Qwen4-35B-A3B"
     assert cfg.semantic_vlm.max_concurrency == 6
     assert cfg.semantic_vlm.timeout_s == 6.0
-    assert cfg.semantic_vlm.max_tokens == 160
+    assert cfg.semantic_vlm.max_tokens == 256
     assert cfg.semantic_vlm.enable_thinking is False
     assert cfg.semantic_vlm.response_format_json is True
     assert cfg.semantic_vlm.stream is True
@@ -119,7 +119,7 @@ def test_5090_qwen4_config_strict_validation() -> None:
     assert cfg35.semantic_vlm.provider == "llama_cpp"
     assert cfg35.semantic_vlm.model == "Qwen3.5-9B"
     assert cfg35.semantic_vlm.max_concurrency == 10
-    assert cfg35.semantic_vlm.max_tokens == 160
+    assert cfg35.semantic_vlm.max_tokens == 256
     assert cfg35.semantic_vlm.enable_thinking is False
     assert cfg35.semantic_vlm.response_format_json is True
 

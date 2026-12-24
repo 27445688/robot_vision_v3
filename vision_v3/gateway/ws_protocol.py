@@ -40,6 +40,7 @@ from vision_v3.contracts.messages import (
 from vision_v3.core.types import StereoFrame, WorldSnapshot
 from vision_v3.gateway.auth import check_ws_auth
 from vision_v3.perception.stereo import split_sxs_stereo
+from vision_v3.semantic.marks import choose_marks
 from vision_v3.session.manager import SessionManager
 
 try:
@@ -160,6 +161,9 @@ async def handle_robot_websocket(
     # Latest-frame-wins 1-slot mailbox so slow GPU spikes drop stale frames instead of queueing lag
     latest_frame_slot: dict[str, Any] = {"item": None, "dropped": 0}
     frame_ready = asyncio.Event()
+    own_frame: StereoFrame | None = None  # the frame received here that is being processed right now
+    latest_result_slot: dict[str, Any] = {"item": None}
+    result_ready = asyncio.Event()
 
     def _remember_pushed(key: tuple[Any, ...]) -> None:
         if key in pushed_keys_set:
@@ -220,6 +224,10 @@ async def handle_robot_websocket(
         await push_feedback(snapshot, fb, source=source)
 
     async def on_external_gaze(snapshot: WorldSnapshot, attention: AttentionDecision, source: str) -> None:
+        # Frames this connection sent are answered by frame_worker; all others are pushed from here
+        if source == "frame" and snapshot.frame is not own_frame:
+            latest_result_slot["item"] = (snapshot, attention)
+            result_ready.set()
         # Immediately push gaze_target to the robot when Brain/HTTP issues a look_at/release_gaze directive
         if source != "directive":
             return
@@ -238,6 +246,25 @@ async def handle_robot_websocket(
                 "gaze_target": attention.command.model_dump(),
             }
         )
+
+    async def result_worker() -> None:
+        """Positions for every frame that reached V3 another way, e.g. from its own LiveKit camera."""
+        while not closed:
+            await result_ready.wait()
+            result_ready.clear()
+            item, latest_result_slot["item"] = latest_result_slot["item"], None
+            if item is None:
+                continue
+            snapshot, attention = item
+            await safe_send(
+                {
+                    "type": "gaze_target",
+                    "robot_id": rid,
+                    "frame_id": snapshot.frame.frame_id,
+                    "gaze_target": attention.command.model_dump(),
+                    "compat_v2": session.compat_payloads(snapshot, attention),
+                }
+            )
 
     session.set_async_feedback_handler(on_async_feedback)
     session.add_feedback_listener(on_external_feedback)
@@ -264,6 +291,7 @@ async def handle_robot_websocket(
         frame_ready.set()
 
     async def frame_worker() -> None:
+        nonlocal own_frame
         while not closed:
             await frame_ready.wait()
             while not closed:
@@ -279,6 +307,7 @@ async def handle_robot_websocket(
                 except Exception as exc:
                     await push_error("invalid_frame", str(exc))
                     continue
+                own_frame = frame
                 try:
                     step = await session.process_frame(frame)
                 except Exception as exc:
@@ -356,6 +385,7 @@ async def handle_robot_websocket(
                 local_gaze_directive_ids.discard(directive.request_id)
 
     worker_task = asyncio.create_task(frame_worker())
+    result_task = asyncio.create_task(result_worker())
     try:
         while True:
             msg = await websocket.receive()
@@ -459,9 +489,10 @@ async def handle_robot_websocket(
         session.remove_gaze_listener(on_external_gaze)
         frame_ready.set()
         worker_task.cancel()
+        result_task.cancel()
         for t in list(bg_tasks):
             t.cancel()
-        await asyncio.gather(worker_task, *bg_tasks, return_exceptions=True)
+        await asyncio.gather(worker_task, result_task, *bg_tasks, return_exceptions=True)
 
 
 def _compact_gaze_summary(
@@ -472,12 +503,16 @@ def _compact_gaze_summary(
     source: str,
 ) -> dict[str, Any]:
     """Build lightweight Brain-oriented gaze & presence summary (no heavy raw frame/keypoints)."""
+    frame = snapshot.frame
+    labels = {m.person_id: m.label for m in choose_marks(snapshot.people, frame.width, frame.height)}
     people_summary = [
         {
             "person_id": p.person_id,
             "name": p.name if p.identity_state == "identified" else None,
+            "label": labels.get(p.person_id),
             "identity_state": p.identity_state,
             "distance_m": round(p.distance_m, 3) if p.distance_m is not None else None,
+            "held_objects": list(p.held_objects),
             "facing_robot": p.facing_robot,
             "lip_speaking": p.lip_speaking,
             "is_waving": p.is_waving,
@@ -490,7 +525,7 @@ def _compact_gaze_summary(
         "robot_id": robot_id,
         "frame_id": snapshot.frame.frame_id,
         "source": source,
-        "gaze_target": attention.command.model_dump(),
+        "gaze_target": attention.command.model_dump(exclude={"people"}),
         "people_count": len(people_summary),
         "people": people_summary,
         "events": list(attention.events),

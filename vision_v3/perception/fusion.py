@@ -43,7 +43,6 @@ class _TrackMemory:
     identity_confidence: float | None = None
     name_confirmed_ms: int = 0
     reid_ema: np.ndarray | None = None
-    last_face_box: Box | None = None
     last_liveness_ok: bool = True
     last_liveness_depth_std_m: float | None = None
     vote_history: deque[str | None] = field(default_factory=lambda: deque(maxlen=12))
@@ -332,9 +331,12 @@ class PersonFaceReIDFusion:
             people[pi].face = faces[fi]
             mem = self._tracks.get(people[pi].person_id)
             if mem is not None:
-                mem.last_face_box = faces[fi].box
                 mem.last_liveness_ok = faces[fi].liveness_ok
                 mem.last_liveness_depth_std_m = faces[fi].liveness_depth_std_m
+        for person in people:
+            # Landmarks come with every frame, face detection only now and then. Whoever follows the
+            # face needs it on every frame, and without jumps between two ways of measuring it.
+            person.face_box = _face_box_from_keypoints(person) or (person.face.box if person.face else None)
 
         # 3. Check crowd overlap (bodies heavily overlapping cannot blindly keep unverified track-hold names)
         crowded: set[str] = set()
@@ -458,18 +460,15 @@ class PersonFaceReIDFusion:
                     person.identity_state = "unknown" if person.face else "no_face"
                     person.identity_confidence = None
 
-        # 6b. On FaceReID-skipped frames, preserve continuous face_bbox & liveness via RTMW face68
+        # 6b. On FaceReID-skipped frames, the landmarks still tell whether there is a face
         if face_reid_skipped:
             for person in people:
-                if person.face is not None or person.identity_state != "identified":
-                    continue
                 mem = self._tracks.get(person.person_id)
-                if mem is None:
+                if person.face_box is None or mem is None:
                     continue
-                synth_box = _face_box_from_keypoints(person) or mem.last_face_box
-                if synth_box is not None and synth_box.is_valid():
+                if person.identity_state == "identified":
                     person.face = FaceObservation(
-                        box=synth_box,
+                        box=person.face_box,
                         confidence=person.confidence,
                         embedding=None,
                         landmarks5=None,
@@ -479,6 +478,8 @@ class PersonFaceReIDFusion:
                         liveness_depth_std_m=mem.last_liveness_depth_std_m,
                         liveness_ok=mem.last_liveness_ok,
                     )
+                else:
+                    person.identity_state = "unknown"
 
         # 7. Include unmatched faces (e.g., extreme close-up where only head is visible)
         for fi, face in enumerate(faces):
@@ -491,6 +492,7 @@ class PersonFaceReIDFusion:
                 body_box=None,
                 confidence=face.confidence,
                 face=face,
+                face_box=face.box,
                 identity_state="unknown",
             )
             people.append(p)

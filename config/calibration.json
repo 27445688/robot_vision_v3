@@ -75,14 +75,10 @@
     }
   },
   "semantic_trigger": {
-    "min_event_interval_ms": 1200,
+    "min_event_interval_ms": 3000,
+    "heartbeat_interval_ms": 15000,
     "event_rearm_ms": 3000,
-    "hand_raised_vlm_cooldown_ms": 8000,
-    "heartbeat_interval_ms": 6000,
     "asr_min_chars": 2,
-    "visual_trigger_keywords": [
-      "看", "这个", "那个", "手里", "拿", "桌", "穿", "衣服", "表情",
-      "谁", "左边", "右边", "前面", "后面", "颜色", "字", "像", "好看"
-    ]
+    "speech_end_lag_ms": 700
   }
 }

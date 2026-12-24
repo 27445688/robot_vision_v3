@@ -114,6 +114,28 @@ class _ClientSideWsAdapter:
             return json.dumps(item, ensure_ascii=False)
 
 
+def test_brain_sdk_arguments_reach_the_wire(monkeypatch) -> None:
+    """The contracts ignore fields they do not know, so a wrong name would be lost without an error."""
+    sent: list[dict[str, Any]] = []
+
+    async def capture(message: dict[str, Any]) -> None:
+        sent.append(message["payload"])
+
+    async def run() -> None:
+        brain = BrainVisionWsClient("ws://127.0.0.1:8780", "robot_sdk")
+        monkeypatch.setattr(brain, "_send_json", capture)
+        await brain.send_asr(
+            "你看这个", speech_started_ago_ms=2900, speech_ended_ago_ms=210, speaker_name="王小明", speaker_confidence=0.8
+        )
+        await brain.ask_vision("左边有什么", fresh_frame=True)
+
+    asyncio.run(run())
+    asr, question = sent
+    assert (asr["speech_started_ago_ms"], asr["speech_ended_ago_ms"]) == (2900, 210)
+    assert (asr["speaker_name"], asr["speaker_confidence"]) == ("王小明", 0.8)
+    assert question["fresh_frame"] is True
+
+
 def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("VISION_V3_API_TOKEN", "brain-sdk-secret")
     _app, mgr = _make_test_app(tmp_path, async_semantic=True)

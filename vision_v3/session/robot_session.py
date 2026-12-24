@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import numpy as np
 
@@ -41,8 +42,14 @@ from vision_v3.perception.wholebody_geometry import (
     estimate_head_pose,
     extract_hand_gestures,
 )
-from vision_v3.semantic.service import UnifiedSemanticService
+from vision_v3.semantic.service import Exchange, UnifiedSemanticService
 from vision_v3.semantic.trigger import SemanticTriggerPolicy
+from vision_v3.session.look_slot import LookSlot
+from vision_v3.session.views import choose_view, image_sharpness, who_was_speaking
+
+NO_FRAME_AFTER_MS = 3_000  # a camera silent for this long is down; its last frame is not "now"
+FOLLOW_UP_MS = 30_000  # "那这个呢" refers to a question at most this old
+VIDEO_DELAY_MS = 200  # from the camera to V3; whatever arrives sooner was taken before the request
 
 
 @dataclass(slots=True)
@@ -83,7 +90,10 @@ class RobotSession:
         self._feedback_listeners: list[Callable[[WorldSnapshot | None, VisionFeedback, str], Any]] = []
         self._gaze_listeners: list[Callable[[WorldSnapshot, AttentionDecision, str], Any]] = []
 
-        self.frame_ring: FrameRing[WorldSnapshot] = FrameRing(maxlen=32)
+        # Everything that arrives is timed with this one clock, never with the sender's: robot, brain
+        # and V3 clocks are not synchronised. Replays substitute their own.
+        self.clock_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000)
+        self.frame_ring: FrameRing[WorldSnapshot] = FrameRing()
         self.lip_tracker = LipActivityTracker()
         self.wave_tracker = WaveActivityTracker()
         self.facial_cue_tracker = FacialCueTracker()
@@ -98,7 +108,9 @@ class RobotSession:
         self._face_reid_skips: int = 0
         self._last_depth_map: np.ndarray | None = None
         self._stereo_inflight: asyncio.Task[None] | None = None
-        self._semantic_inflight: asyncio.Task[None] | None = None
+        self._looks: LookSlot[VisionFeedback] = LookSlot()
+        self._semantic_inflight: asyncio.Task[None] | None = None  # delivers the running background look
+        self._exchanges: deque[list[Any]] = deque(maxlen=3)  # when, what the user said, what was answered
         self._last_attention: AttentionDecision | None = None
         self._last_feedback: VisionFeedback | None = None
         self._pending_async_feedback: tuple[WorldSnapshot, VisionFeedback] | None = None
@@ -120,6 +132,9 @@ class RobotSession:
 
     def update_telemetry(self, telemetry: EmbeddedTelemetry) -> None:
         self._last_active_mono = time.monotonic()
+        newest = self.frame_ring.latest()
+        if newest is not None:  # its age is judged against the frames, which may carry another clock
+            telemetry = telemetry.model_copy(update={"device_ts_ms": newest.frame.device_ts_ms})
         self.attention.update_telemetry(telemetry)
 
     def set_async_feedback_handler(
@@ -266,6 +281,7 @@ class RobotSession:
 
     async def _process_frame_locked(self, frame: StereoFrame) -> FrameStepResult:
         self._last_active_mono = time.monotonic()
+        arrived_ms = self.clock_ms()
         cal = self.calibration_store.current
         span = PipelineSpan(robot_id=self.robot_id, frame_id=frame.frame_id, trigger="frame")
         span.record("capture_age_ms", max(0.0, float(frame.received_ts_ms - frame.device_ts_ms)))
@@ -491,77 +507,36 @@ class RobotSession:
                 objects=objects,
                 depth_map_m=depth_map,
                 timings_ms=dict(span.stages),
+                arrived_ms=arrived_ms,
+                sharpness=image_sharpness(frame.left_bgr),
             )
-            self.frame_ring.push(snapshot)
             attention = self.attention.step(snapshot, calibration=cal)
-            self._last_attention = attention
+            self._last_attention = snapshot.attention = attention
+            self.frame_ring.push(snapshot)
         await self._broadcast_gaze(snapshot, attention, "frame")
 
-        # 3. Event-driven slow semantic VLM (only runs on scene_change / heartbeat)
+        # 3. Background look when the scene changed or the last description got old
         feedback: VisionFeedback | None = None
         feedback_snapshot: WorldSnapshot = snapshot
-        async_semantic = self.semantic_service.config.async_frame_semantic
         trig = self.trigger_policy.evaluate_frame(
             snapshot,
             attention.events,
             thresholds=cal.semantic_trigger,
-            busy=async_semantic and self._semantic_inflight is not None and not self._semantic_inflight.done(),
+            busy=self._looks.busy or self.semantic_service.background_full,
         )
         if trig.should_run and trig.trigger is not None:
-            trig_kind = trig.trigger
-            # Lead with the events that caused this call: they may have been raised a few frames ago
-            sem_attention = replace(
-                attention, events=[*trig.events, *(e for e in attention.events if e not in trig.events)]
-            )
-            if async_semantic:
+            # Lead with the events that caused this look: they may have been raised a few frames ago
+            events = [*trig.events, *(e for e in attention.events if e not in trig.events)]
+            look = self._looks.start(self._look(snapshot, trigger=trig.trigger, events=events))
+            if self.semantic_service.config.async_frame_semantic:
                 span.record("semantic_ms", 0.0)
-
-                async def _bg_semantic() -> None:
-                    bg_span = PipelineSpan(
-                        robot_id=self.robot_id,
-                        frame_id=snapshot.frame.frame_id,
-                        trigger=trig_kind,
-                    )
-                    try:
-                        with bg_span.measure("semantic_ms"):
-                            fb = await self.semantic_service.analyze(
-                                snapshot,
-                                sem_attention,
-                                trigger=trig_kind,
-                                calibration=cal,
-                            )
-                        self._last_feedback = fb
-                        self.clock_recorder.commit(bg_span)
-                        delivered = False
-                        handler = self._on_async_feedback
-                        if handler is not None:
-                            try:
-                                maybe_coro = handler(snapshot, fb)
-                                res = await maybe_coro if asyncio.iscoroutine(maybe_coro) else maybe_coro
-                                delivered = True if res is None else bool(res)
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception:
-                                delivered = False
-                        if not delivered:
-                            self._pending_async_feedback = (snapshot, fb)
-                        await self._broadcast_feedback(snapshot, fb, "async_frame")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        return
-
-                self._semantic_inflight = asyncio.create_task(_bg_semantic())
+                self._semantic_inflight = asyncio.create_task(self._deliver_background(look, snapshot))
             else:
                 with span.measure("semantic_ms"):
-                    feedback = await self.semantic_service.analyze(
-                        snapshot,
-                        sem_attention,
-                        trigger=trig_kind,
-                        calibration=cal,
-                    )
+                    feedback = await self._looks.result(look)
+                if feedback is not None:
                     self._last_feedback = feedback
-                await self._broadcast_feedback(snapshot, feedback, trig_kind)
+                    await self._broadcast_feedback(snapshot, feedback, trig.trigger)
         else:
             span.record("semantic_ms", 0.0)
 
@@ -571,22 +546,10 @@ class RobotSession:
             self._pending_async_feedback = None
 
         # 4. Dispatch & v2 compat projection
-        compat_payloads: dict[str, Any] = {}
         with span.measure("dispatch_ms"):
-            if self.compat_adapter is not None:
-                target_id = attention.command.target_person_id
-                emo = None
-                if self._last_feedback is not None:
-                    emo = (
-                        self._last_feedback.person_emotions.get(target_id)
-                        if target_id
-                        else None
-                    ) or self._last_feedback.emotion
-                compat_payloads["vision_people"] = self.compat_adapter.vision_people(snapshot, attention)
-                compat_payloads["legacy_face"] = self.compat_adapter.legacy_face(snapshot, attention, emotion=emo)
-                compat_payloads["legacy_gesture"] = self.compat_adapter.legacy_gesture(snapshot, attention)
-                if feedback is not None:
-                    compat_payloads["visualllm_v2"] = self.compat_adapter.visualllm_v2(feedback_snapshot, feedback)
+            compat_payloads = self.compat_payloads(snapshot, attention)
+            if self.compat_adapter is not None and feedback is not None:
+                compat_payloads["visualllm_v2"] = self.compat_adapter.visualllm_v2(feedback_snapshot, feedback)
 
         self._frames_processed += 1
         clock_record = self.clock_recorder.commit(span)
@@ -599,83 +562,216 @@ class RobotSession:
             clock_record=clock_record,
         )
 
-    async def handle_asr(self, asr: AsrEvent, *, wait_frame_timeout_s: float = 0.25) -> VisionFeedback | None:
-        """Condition attention and run ASR-aligned unified VLM semantic feedback."""
-        self._last_active_mono = time.monotonic()
-        cal = self.calibration_store.current
-        self.attention.update_asr(asr)
+    def compat_payloads(self, snapshot: WorldSnapshot, attention: AttentionDecision) -> dict[str, Any]:
+        """The per-frame v2 messages for this frame."""
+        if self.compat_adapter is None:
+            return {}
+        emotion = None
+        if self._last_feedback is not None:
+            target_id = attention.command.target_person_id
+            emotion = self._last_feedback.person_emotions.get(target_id or "") or self._last_feedback.emotion
+        return {
+            "vision_people": self.compat_adapter.vision_people(snapshot, attention),
+            "legacy_face": self.compat_adapter.legacy_face(snapshot, attention, emotion=emotion),
+            "legacy_gesture": self.compat_adapter.legacy_gesture(snapshot, attention),
+        }
 
-        # Fast side-effect-free precheck rejects empty/partial/duplicate ASR immediately without waiting 250ms
-        pre_trig = self.trigger_policy.evaluate_asr(
-            asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger, commit=False
-        )
-        if not pre_trig.should_run:
-            return None
-
-        # Align frame with ASR timestamp before committing trigger timestamps so an empty ring never suppresses scene_change
-        snapshot = self.frame_ring.shows_after(max(0, asr.ts_ms - 250))
-        if snapshot is None:
-            snapshot = await self.frame_ring.wait_after(
-                max(0, asr.ts_ms - 250),
-                require_head_still=False,
-                timeout_s=wait_frame_timeout_s,
-            )
-        if snapshot is None:
-            snapshot = self.frame_ring.latest()
-        if snapshot is None:
-            return None
-
-        trig = self.trigger_policy.evaluate_asr(
-            asr, now_ms=asr.ts_ms, thresholds=cal.semantic_trigger, commit=True
-        )
-        if not trig.should_run:
-            return None
-
-        span = PipelineSpan(robot_id=self.robot_id, frame_id=snapshot.frame.frame_id, trigger="asr")
-        span.metadata["utterance_id"] = asr.utterance_id
-        with span.measure("fusion_attn_ms"):
-            attention = self.attention.step(snapshot, calibration=cal)
-            self._last_attention = attention
+    async def _look(
+        self,
+        view: WorldSnapshot,
+        *,
+        trigger: Literal["asr", "scene_change", "directive", "heartbeat"],
+        events: list[str] | None = None,
+        asr: AsrEvent | None = None,
+        directive: VisionDirective | None = None,
+        speaker: Person3D | None = None,
+        previous: Exchange | None = None,
+    ) -> VisionFeedback:
+        attention: AttentionDecision = view.attention
+        if events is not None:
+            attention = replace(attention, events=events)
+        if speaker is not None:
+            attention = replace(attention, active_speaker=speaker)
+        span = PipelineSpan(robot_id=self.robot_id, frame_id=view.frame.frame_id, trigger=trigger)
+        if asr is not None:
+            span.metadata["utterance_id"] = asr.utterance_id
         with span.measure("semantic_ms"):
             feedback = await self.semantic_service.analyze(
-                snapshot,
+                view,
                 attention,
-                trigger="asr",
-                calibration=cal,
+                trigger=trigger,
+                calibration=self.calibration_store.current,
                 asr=asr,
+                directive=directive,
+                previous=previous,
             )
         self.clock_recorder.commit(span)
-        if not asr.is_final and self.trigger_policy.is_finalized(asr.utterance_id):
-            # The full sentence arrived meanwhile and gets its own answer; drop this half-sentence one
-            return None
-        self._last_feedback = feedback
-        await self._broadcast_feedback(snapshot, feedback, "asr")
         return feedback
+
+    async def _deliver_background(self, look: asyncio.Task[VisionFeedback], snapshot: WorldSnapshot) -> None:
+        feedback = await self._looks.result(look)
+        if feedback is None:
+            return  # a question took over; its answer describes the scene just as well
+        self._last_feedback = feedback
+        delivered = False
+        if self._on_async_feedback is not None:
+            try:
+                result = self._on_async_feedback(snapshot, feedback)
+                if asyncio.iscoroutine(result):
+                    result = await result
+                delivered = result is None or bool(result)
+            except Exception:
+                delivered = False
+        if not delivered:
+            self._pending_async_feedback = (snapshot, feedback)
+        await self._broadcast_feedback(snapshot, feedback, "async_frame")
+
+    async def _answer(
+        self,
+        view: WorldSnapshot | None,
+        question: str,
+        *,
+        source: Literal["asr", "directive"],
+        asr: AsrEvent | None = None,
+        directive: VisionDirective | None = None,
+        speaker: Person3D | None = None,
+        taken_after_ms: int | None = None,
+    ) -> VisionFeedback | None:
+        """Look at ``view``, or at the next still frame taken after ``taken_after_ms``.
+
+        None if a newer question replaced this one before it was answered.
+        """
+        now_ms = self.clock_ms()
+        # The same question again means that the head has turned since: the old answer would mislead
+        previous = next(
+            (
+                Exchange(text, answer, seconds_ago=round((now_ms - asked_ms) / 1000))
+                for asked_ms, text, answer in reversed(self._exchanges)
+                if text != question and now_ms - asked_ms <= FOLLOW_UP_MS
+            ),
+            None,
+        )
+        exchange = [now_ms, question, ""]
+        self._exchanges.append(exchange)
+
+        async def look() -> VisionFeedback:
+            nonlocal view
+            if taken_after_ms is not None:
+                view = await self._still_view_after(taken_after_ms)
+            if view is None:
+                return self._no_frame_feedback(source, asr, directive)
+            newest = self.frame_ring.latest() or view
+            self.trigger_policy.question_asked(newest.frame.device_ts_ms)
+            return await self._look(
+                view, trigger=source, asr=asr, directive=directive, speaker=speaker, previous=previous
+            )
+
+        feedback = await self._looks.result(self._looks.start(look()))
+        if feedback is None:
+            return None
+        exchange[2] = feedback.semantic_answer
+        self._last_feedback = feedback
+        await self._broadcast_feedback(view, feedback, source)
+        return feedback
+
+    def _no_frame_feedback(
+        self,
+        trigger: Literal["asr", "directive"],
+        asr: AsrEvent | None,
+        directive: VisionDirective | None,
+    ) -> VisionFeedback:
+        """Tell the asker at once that there is no picture, instead of letting them wait for one."""
+        return VisionFeedback(
+            robot_id=self.robot_id,
+            frame_id=0,
+            device_ts_ms=0,
+            generated_ts_ms=int(time.time() * 1000),
+            trigger=trigger,
+            status="failed",
+            error="no_frame",
+            utterance_id=asr.utterance_id if asr else None,
+            request_id=directive.request_id if directive else None,
+        )
+
+    def _current_view(self) -> WorldSnapshot | None:
+        """The newest frame, unless the camera has gone silent."""
+        newest = self.frame_ring.latest()
+        if newest is None or self.clock_ms() - newest.arrived_ms > NO_FRAME_AFTER_MS:
+            return None
+        return newest
+
+    async def _still_view_after(self, taken_after_ms: int) -> WorldSnapshot | None:
+        """The next frame taken after this moment, preferably one on which the head is not moving."""
+        arrived_after_ms = taken_after_ms + VIDEO_DELAY_MS
+        still = await self.frame_ring.wait_for(
+            lambda v: v.arrived_ms > arrived_after_ms and not v.frame.head_moving, timeout_s=1.0
+        )
+        if still is not None:
+            return still
+        moving = self.frame_ring.latest()
+        return moving if moving is not None and moving.arrived_ms > taken_after_ms else None
+
+    def _views_while_speaking(self, asr: AsrEvent, *, end_lag_ms: int) -> list[WorldSnapshot]:
+        now_ms = self.clock_ms()
+        if asr.speech_started_ago_ms is None:
+            # Typed text, or a recogniser that does not say: about now
+            return self.frame_ring.between(now_ms - 2000, now_ms)
+        start_ms = now_ms - asr.speech_started_ago_ms - 300
+        end_ms = now_ms - (asr.speech_ended_ago_ms or 0) - end_lag_ms
+        return self.frame_ring.between(start_ms, max(end_ms, start_ms + 600))
+
+    async def handle_asr(self, asr: AsrEvent) -> VisionFeedback | None:
+        """Look once for a finished sentence, at the frame that shows best what it was about."""
+        self._last_active_mono = time.monotonic()
+        cal = self.calibration_store.current
+        newest = self._current_view()
+        frame_now_ms = newest.frame.device_ts_ms if newest is not None else 0
+        self.attention.update_asr(asr.model_copy(update={"ts_ms": frame_now_ms}))
+        if not self.trigger_policy.evaluate_asr(asr, thresholds=cal.semantic_trigger).should_run:
+            return None
+
+        view, speaker = newest, None
+        if newest is not None:
+            views = self._views_while_speaking(asr, end_lag_ms=cal.semantic_trigger.speech_end_lag_ms)
+            speaker_id = who_was_speaking(views)
+            view = choose_view(views, speaker_id) or newest
+            if speaker_id is not None:
+                speaker = view.find_person(speaker_id)
+                self.attention.mark_speaker(
+                    speaker_id, now_ms=frame_now_ms, hold_ms=cal.attention.speaker_post_dwell_ms
+                )
+        return await self._answer(view, asr.text.strip(), source="asr", asr=asr, speaker=speaker)
 
     async def handle_directive(self, directive: VisionDirective) -> dict[str, Any]:
         self._last_active_mono = time.monotonic()
         cal = self.calibration_store.current
+        asked_ms = self.clock_ms()
+        newest = self._current_view()
+        if newest is not None:
+            directive = directive.model_copy(update={"ts_ms": newest.frame.device_ts_ms})
         self.attention.apply_directive(directive, calibration=cal)
-        snapshot = self.frame_ring.latest()
         result: dict[str, Any] = {"ok": True, "request_id": directive.request_id, "action": directive.action}
-        if snapshot is not None:
-            attention = self.attention.step(snapshot, calibration=cal)
-            self._last_attention = attention
-            result["gaze_target"] = attention.command.model_dump()
-            if directive.action in ("look_at", "release_gaze", "cancel_directive"):
-                await self._broadcast_gaze(snapshot, attention, "directive")
-            trig = self.trigger_policy.evaluate_directive(directive, now_ms=directive.ts_ms)
-            if trig.should_run:
-                fb = await self.semantic_service.analyze(
-                    snapshot,
-                    attention,
-                    trigger="directive",
-                    calibration=cal,
-                    directive=directive,
-                )
-                self._last_feedback = fb
-                result["feedback"] = fb.model_dump()
-                await self._broadcast_feedback(snapshot, fb, "directive")
+        if directive.action != "ask_vision":
+            if newest is not None:
+                attention = self.attention.step(newest, calibration=cal, detect_events=False)
+                self._last_attention = attention
+                result["gaze_target"] = attention.command.model_dump()
+                await self._broadcast_gaze(newest, attention, "directive")
+            return result
+
+        feedback = await self._answer(
+            choose_view(self.frame_ring.between(asked_ms - 500, asked_ms)) or newest,
+            directive.question or "",
+            source="directive",
+            directive=directive,
+            taken_after_ms=asked_ms if directive.fresh_frame else None,
+        )
+        if feedback is None:
+            result.update(ok=False, error="superseded")
+        else:
+            result.update(ok=feedback.status == "ok", feedback=feedback.model_dump())
+            if feedback.error is not None:
+                result["error"] = feedback.error
         return result
 
     def cancel_background_tasks(self) -> None:
@@ -684,9 +780,9 @@ class RobotSession:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        for attr in ("_stereo_inflight", "_semantic_inflight"):
-            task = getattr(self, attr, None)
-            setattr(self, attr, None)
+        tasks: list[asyncio.Task[Any] | None] = [self._stereo_inflight, self._semantic_inflight, self._looks.take()]
+        self._stereo_inflight = self._semantic_inflight = None
+        for task in tasks:
             if task is None or task.done():
                 continue
             try:
