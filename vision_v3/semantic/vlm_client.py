@@ -494,7 +494,7 @@ class FakeVlmClient:
             "semantic_answer": "【1】正面向机器人微笑，手里拿着一个浅蓝色陶瓷杯。",
             "scene_summary": "桌面近处有一位互动者，桌面上放着水杯。",
             "emotion": "happy",
-            "person_emotions": {"P1": "happy", "P2": "neutral"},
+            "person_emotions": {"P1": "happy moderate", "P2": "neutral"},
         }
         return VlmResponse(
             text=json.dumps(structured, ensure_ascii=False),

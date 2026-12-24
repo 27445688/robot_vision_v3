@@ -42,6 +42,7 @@ from vision_v3.perception.wholebody_geometry import (
     estimate_head_pose,
     extract_hand_gestures,
 )
+from vision_v3.semantic.annoyance import AnnoyanceCheck
 from vision_v3.semantic.service import Exchange, UnifiedSemanticService
 from vision_v3.semantic.trigger import SemanticTriggerPolicy
 from vision_v3.session.look_slot import LookSlot
@@ -111,6 +112,7 @@ class RobotSession:
         self._looks: LookSlot[VisionFeedback] = LookSlot()
         self._semantic_inflight: asyncio.Task[None] | None = None  # delivers the running background look
         self._exchanges: deque[list[Any]] = deque(maxlen=3)  # when, what the user said, what was answered
+        self._annoyance = AnnoyanceCheck()
         self._last_attention: AttentionDecision | None = None
         self._last_feedback: VisionFeedback | None = None
         self._pending_async_feedback: tuple[WorldSnapshot, VisionFeedback] | None = None
@@ -612,6 +614,7 @@ class RobotSession:
                 asr=asr,
                 directive=directive,
                 previous=previous,
+                annoyance=self._annoyance,
             )
         self.clock_recorder.commit(span)
         return feedback

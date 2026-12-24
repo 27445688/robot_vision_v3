@@ -186,6 +186,7 @@ class VisionFeedback(WireModel):
     semantic_answer: str = ""
     scene_summary: str = ""
     emotion: str | None = None
+    emotion_intensity: Literal["subtle", "moderate", "strong"] | None = None  # none for "neutral"
     person_emotions: dict[str, str] = Field(default_factory=dict)
     people: list[PersonSummary3D] = Field(default_factory=list)
     events: list[str] = Field(default_factory=list)

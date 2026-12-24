@@ -97,6 +97,7 @@ async def _run_level(
                     "semantic_answer": fb.semantic_answer,
                     "scene_summary": fb.scene_summary,
                     "emotion": fb.emotion,
+                    "emotion_intensity": fb.emotion_intensity,
                     "person_emotions": fb.person_emotions,
                     "timings_ms": fb.timings_ms,
                 }

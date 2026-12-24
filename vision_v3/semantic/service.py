@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -15,27 +16,40 @@ from vision_v3.contracts.messages import (
     VisionFeedback,
 )
 from vision_v3.core.types import Person3D, WorldSnapshot
+from vision_v3.semantic.annoyance import AnnoyanceCheck
 from vision_v3.semantic.decider import Decider, HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks, finish_text
 from vision_v3.semantic.vlm_client import FakeVlmClient, OpenAICompatVlmClient, VlmClient
 
-# Canonical 7-class social emotion taxonomy -> Chinese display labels
+# The emotions and intensities the brain can react to -> Chinese display labels
 EMOTION_ZH: dict[str, str] = {
     "neutral": "平静",
     "happy": "开心",
     "curious": "好奇",
     "surprised": "惊讶",
+    "focused": "专注",
     "sad": "难过",
     "confused": "困惑",
     "tired": "疲惫",
+    "annoyed": "烦躁",
 }
+INTENSITY_ZH: dict[str, str] = {"subtle": "细微", "moderate": "明显", "strong": "强烈"}
 
 
-def emotion_to_zh(emotion: str | None) -> str:
+def emotion_to_zh(emotion: str | None, intensity: str | None = None) -> str:
     if not emotion:
         return "-"
-    key = emotion.strip().lower()
-    return EMOTION_ZH.get(key, emotion)
+    label = EMOTION_ZH.get(emotion.strip().lower(), emotion)
+    return f"{label}·{INTENSITY_ZH[intensity]}" if intensity in INTENSITY_ZH else label
+
+
+def read_emotion(written: Any) -> tuple[str | None, str | None]:
+    """The emotion and the intensity in what the model wrote about one person, e.g. "happy strong"."""
+    words = re.findall(r"[a-z]+", str(written).lower())
+    return (
+        next((word for word in words if word in EMOTION_ZH), None),
+        next((word for word in words if word in INTENSITY_ZH), None),
+    )
 
 
 def _has_clear_face_for_emotion(person: Person3D | None) -> bool:
@@ -73,11 +87,15 @@ SYSTEM_PROMPT_V3 = (
     "画面中人物可能带有紫色编号框 P1、P2 等，编号框是后加的标注，不要描述它。"
     "请严格输出单行紧凑 JSON 对象（不要换行、不要缩进、不要 Markdown 代码块），仅包含四个字段："
     "semantic_answer（30字内精准中文，按用户消息里“semantic_answer 的要求”填写）、"
-    "scene_summary（60到100字中文画面描述：每个人的位置、衣着、动作和手里的东西，再写主要物品和环境，用第三人称）、"
-    "emotion（当前主互动者情绪，仅限 happy/neutral/curious/surprised/sad/confused/tired 之一）、"
-    "person_emotions（对象，键为画面全部人物编号如 P1、P2，值为对应情绪词）。"
+    "scene_summary（60到100字中文画面描述：每个人的位置、衣着、动作和手里的东西，再写主要物品和环境，用第三人称，不判断心情）、"
+    "emotion（当前主互动者的情绪词）、"
+    "person_emotions（对象，键为画面全部人物编号如 P1、P2，值为“情绪词 强度”，用空格隔开，neutral 不写强度）。"
     "以上两段文字写到带框人物时，先写位置或外貌，再紧跟【数字】，例如“左边穿黑衣服的人【1】”。"
+    f"情绪词仅限 {'/'.join(EMOTION_ZH)} 之一。"
+    "强度仅限 subtle（细看才看得出）/moderate（清楚看得出）/strong（一眼就看得出）之一。"
     "情绪判断必须严格保守：只有正脸或半侧脸清晰可见且表情明确时才输出非 neutral 情绪；若人物远景模糊、侧身背对、被遮挡或看不清五官，一律输出 neutral，严禁猜测微笑或好奇。"
+    "只有 focused 看动作不看脸：盯着屏幕、书本或手机做事就用它，侧脸、低头、专心时皱眉都算，看着镜头不算。"
+    "annoyed 只用于明显的不耐烦或生气，拿不准就用 neutral。"
     "只写看得见的，看不清就写看不清，严禁编造画面中不可见的信息。"
 )
 
@@ -243,15 +261,28 @@ class UnifiedSemanticService:
 
     @staticmethod
     def _read_emotions(
-        structured: dict[str, Any], snapshot: WorldSnapshot, marks: list[Mark], partner: Person3D | None
-    ) -> tuple[str | None, dict[str, str]]:
-        """The conversation partner's emotion and everybody's, both only for faces that can be read."""
+        structured: dict[str, Any],
+        snapshot: WorldSnapshot,
+        marks: list[Mark],
+        partner: Person3D | None,
+        annoyance: AnnoyanceCheck | None,
+    ) -> tuple[tuple[str | None, str | None], dict[str, str]]:
+        """The conversation partner's emotion with its intensity, and everybody's emotion."""
 
-        def read(value: Any, person: Person3D | None) -> str:
-            word = str(value).strip().lower()
-            return word if word in EMOTION_ZH and _has_clear_face_for_emotion(person) else "neutral"
+        def read(written: Any, person: Person3D | None) -> tuple[str, str | None]:
+            emotion, intensity = read_emotion(written)
+            if emotion is None or person is None:
+                return "neutral", None
+            if emotion == "focused" and person.facing_robot:
+                emotion = "neutral"  # they are with the robot; the brain would lower its voice for them
+            if emotion != "focused" and not _has_clear_face_for_emotion(person):
+                return "neutral", None  # being busy shows in what somebody does, the rest only in the face
+            taken_ms = snapshot.frame.device_ts_ms
+            if annoyance is not None and not annoyance.may_report(person.person_id, emotion, taken_ms):
+                return "neutral", None
+            return emotion, None if emotion == "neutral" else intensity or "moderate"
 
-        per_person: dict[str, str] = {}
+        per_person: dict[str, tuple[str, str | None]] = {}
         raw = structured.get("person_emotions")
         if isinstance(raw, dict):
             by_number = {str(m.number): m.person_id for m in marks}
@@ -259,10 +290,11 @@ class UnifiedSemanticService:
                 person_id = by_number.get(str(key).strip().removeprefix("P"))
                 if person_id is not None and value:
                     per_person[person_id] = read(value, snapshot.find_person(person_id))
+        emotions = {person_id: emotion for person_id, (emotion, _intensity) in per_person.items()}
         if partner is not None and partner.person_id in per_person:
-            return per_person[partner.person_id], per_person
+            return per_person[partner.person_id], emotions
         overall = structured.get("emotion")
-        return (read(overall, partner) if overall else None), per_person
+        return (read(overall, partner) if overall else (None, None)), emotions
 
     async def analyze(
         self,
@@ -274,13 +306,23 @@ class UnifiedSemanticService:
         asr: AsrEvent | None = None,
         directive: VisionDirective | None = None,
         previous: Exchange | None = None,
+        annoyance: AnnoyanceCheck | None = None,
     ) -> VisionFeedback:
-        """Look at ``snapshot`` once and describe it. Never raises: a failed look says so."""
+        """Look at ``snapshot`` once and describe it. Never raises: a failed look says so.
+
+        ``annoyance`` is what earlier looks of this robot saw; without it annoyance is reported at once.
+        """
         background = asr is None and directive is None
         self._background_running += background
         try:
             return await self._analyze(
-                snapshot, attention, trigger=trigger, asr=asr, directive=directive, previous=previous
+                snapshot,
+                attention,
+                trigger=trigger,
+                asr=asr,
+                directive=directive,
+                previous=previous,
+                annoyance=annoyance,
             )
         finally:
             self._background_running -= background
@@ -294,6 +336,7 @@ class UnifiedSemanticService:
         asr: AsrEvent | None,
         directive: VisionDirective | None,
         previous: Exchange | None,
+        annoyance: AnnoyanceCheck | None,
     ) -> VisionFeedback:
         t0 = time.perf_counter()
         active_speaker = attention.active_speaker
@@ -333,6 +376,7 @@ class UnifiedSemanticService:
         semantic_answer = ""
         scene_summary = ""
         emotion: str | None = None
+        intensity: str | None = None
         person_emotions: dict[str, str] = {}
         vlm_ms = 0.0
         error: str | None = None
@@ -359,7 +403,9 @@ class UnifiedSemanticService:
                 raw_ans = str(resp.structured.get("semantic_answer") or "")
                 raw_sum = str(resp.structured.get("scene_summary") or "")
                 partner = active_speaker or (snapshot.find_person(gaze_id) if gaze_id else None)
-                emotion, person_emotions = self._read_emotions(resp.structured, snapshot, marks, partner)
+                (emotion, intensity), person_emotions = self._read_emotions(
+                    resp.structured, snapshot, marks, partner, annoyance
+                )
             elif resp.text.lstrip().startswith("{"):
                 raw_ans = raw_sum = ""
                 error = "bad_output"  # JSON cut off at max_tokens; its fragments are not an answer
@@ -403,6 +449,7 @@ class UnifiedSemanticService:
             semantic_answer=semantic_answer,
             scene_summary=scene_summary,
             emotion=emotion,
+            emotion_intensity=intensity,  # type: ignore[arg-type]
             person_emotions=person_emotions,
             people=people_summary,
             events=list(attention.events),

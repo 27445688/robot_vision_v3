@@ -328,7 +328,7 @@ def _draw_annotated_frame(
 
     # Bottom Qwen4 semantic subtitle bar (Chinese emotion & trigger labels)
     if latest_fb is not None and (latest_fb.semantic_answer or latest_fb.scene_summary):
-        emo_zh = emotion_to_zh(latest_fb.emotion)
+        emo_zh = emotion_to_zh(latest_fb.emotion, latest_fb.emotion_intensity)
         trig_zh = _TRIGGER_ZH.get(latest_fb.trigger, latest_fb.trigger)
         ans = f"看图失败：{latest_fb.error}" if latest_fb.error else latest_fb.semantic_answer
         rows = [
@@ -440,7 +440,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         ev_str = ", ".join(item.get("events") or [])[:48] or "-"
         answer = f"看图失败：{item['error']}" if item.get("error") else item.get("semantic_answer")
         ans = "<br>".join(part for part in (answer, item.get("scene_summary")) if part).replace("|", "｜") or "-"
-        emo = emotion_to_zh(item.get("emotion")) if item.get("emotion") else "-"
+        emo = emotion_to_zh(item.get("emotion"), item.get("emotion_intensity"))
         pe_raw = item.get("person_emotions") or {}
         pe_zh = {k: emotion_to_zh(v) for k, v in pe_raw.items()}
         emo_cell = f"{emo}" + (f" / `{pe_zh}`" if pe_zh else "")
@@ -721,6 +721,7 @@ async def run_video_replay(
                             "semantic_answer": fb.semantic_answer,
                             "scene_summary": fb.scene_summary,
                             "emotion": fb.emotion,
+                            "emotion_intensity": fb.emotion_intensity,
                             "person_emotions": dict(fb.person_emotions),
                             "vlm_ms": round(vms, 2),
                         }

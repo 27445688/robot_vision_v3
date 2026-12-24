@@ -144,7 +144,12 @@ def livekit(monkeypatch: pytest.MonkeyPatch) -> _FakeLiveKit:
 class _SlowVlm(FakeVlmClient):
     async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
         await asyncio.sleep(0.05)
-        answer = {"semantic_answer": "杯子是蓝色的", "scene_summary": "一个人坐在桌前", "emotion": "neutral"}
+        answer = {
+            "semantic_answer": "杯子是蓝色的",
+            "scene_summary": "一个人坐在桌前",
+            "emotion": "happy",
+            "person_emotions": {"P1": "happy strong"},
+        }
         return VlmResponse(text="", structured=answer, model="m", provider="fake", latency_ms=50.0)
 
 
@@ -337,6 +342,7 @@ def test_robot_gets_positions_and_brain_gets_answers_for_frames_v3_fetched(
             answer = await _receive(brain, "vision_feedback", source="asr")
             assert (answer["feedback"]["utterance_id"], answer["feedback"]["status"]) == ("turn-2", "ok")
             assert answer["feedback"]["semantic_answer"] == "杯子是蓝色的"
+            assert (answer["feedback"]["emotion"], answer["feedback"]["emotion_intensity"]) == ("happy", "strong")
 
             asked = {"request_id": "look-1", "action": "ask_vision", "question": "左边有什么", "fresh_frame": True}
             await brain.client_send_json({"type": "directive", "payload": asked})

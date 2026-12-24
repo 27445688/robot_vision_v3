@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from vision_v3.config import SemanticVlmConfig
 from vision_v3.contracts.messages import AsrEvent, VisionDirective
 from vision_v3.core.types import Box, HeadPose, Person3D, StereoFrame, Vec3, WorldSnapshot
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks
-from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
+from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService, read_emotion
 from vision_v3.semantic.vlm_client import OpenAICompatVlmClient, _try_parse_json
 
 REQUIRED_FIELDS = ("scene_summary", "emotion", "person_emotions")  # semantic_answer depends on the scenario
@@ -268,6 +269,7 @@ class RequestOutcome:
     answer_ok: bool
     name_bind_ok: bool
     person_emotions_complete: bool
+    emotions: dict[str, str]
     bound_answer: str
     bound_summary: str
     raw_text: str
@@ -313,12 +315,11 @@ async def _run_one(
         bound_summary, named_in_summary = bind_names(str((parsed or {}).get("scene_summary") or ""), marks)
         name_bind_ok = bool(named_in_answer | named_in_summary)
 
+        # Everybody needs one of the known emotions and, unless it is "neutral", an intensity
         pe = (parsed or {}).get("person_emotions")
-        pe_ok = False
-        if isinstance(pe, dict):
-            has_p1 = bool(str(pe.get("P1") or pe.get("1") or "").strip())
-            has_p2 = bool(str(pe.get("P2") or pe.get("2") or "").strip())
-            pe_ok = has_p1 and has_p2
+        emotions = {tag: str(pe.get(tag, "")) for tag in ("P1", "P2")} if isinstance(pe, dict) else {}
+        read = [read_emotion(written) for written in emotions.values()]
+        pe_ok = bool(read) and all(emotion == "neutral" or (emotion and intensity) for emotion, intensity in read)
 
         return RequestOutcome(
             scenario=scenario.name,
@@ -332,6 +333,7 @@ async def _run_one(
             answer_ok=answer_ok,
             name_bind_ok=name_bind_ok,
             person_emotions_complete=pe_ok,
+            emotions=emotions,
             bound_answer=bound_answer,
             bound_summary=bound_summary,
             raw_text=raw,
@@ -349,6 +351,7 @@ async def _run_one(
             answer_ok=False,
             name_bind_ok=False,
             person_emotions_complete=False,
+            emotions={},
             bound_answer="",
             bound_summary="",
             raw_text="",
@@ -470,6 +473,10 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "parsed_json_rate": round(sum(o.parsed_json for o in ok_items) / max(n, 1), 4),
                     "zero_think_rate": round(sum(o.zero_think for o in ok_items) / max(n, 1), 4),
                     "all_4_fields_rate": round(sum(o.all_fields_ok for o in ok_items) / max(n, 1), 4),
+                    "emotions_seen": {
+                        tag: dict(Counter(o.emotions.get(tag, "") for o in ok_items).most_common())
+                        for tag in ("P1", "P2")
+                    },
                     "answer_as_expected_rate": round(sum(o.answer_ok for o in ok_items) / max(n, 1), 4),
                     "answer_as_expected": {
                         s.name: f"{sum(o.answer_ok for o in outcomes if o.scenario == s.name)}"
@@ -516,6 +523,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
             print(f"          Answer by scenario: {summary['quality']['answer_as_expected']}", flush=True)
+            print(f"          Emotions: {summary['quality']['emotions_seen']}", flush=True)
 
         report = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),

@@ -29,7 +29,8 @@ from vision_v3.inference.backends import (
     _synthetic_keypoints_for_box,
 )
 from vision_v3.inference.pool import SharedGpuInferencePool
-from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
+from vision_v3.semantic.annoyance import AnnoyanceCheck
+from vision_v3.semantic.service import EMOTION_ZH, INTENSITY_ZH, SYSTEM_PROMPT_V3, UnifiedSemanticService
 from vision_v3.semantic.vlm_client import FakeVlmClient, VlmResponse
 from vision_v3.session.manager import SessionManager
 
@@ -579,7 +580,8 @@ def test_emotion_is_that_of_the_conversation_partner_and_never_guessed(robot) ->
 
     class _Emotional(FakeVlmClient):
         async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
-            answer = {"semantic_answer": "", "emotion": "sad", "person_emotions": {"P1": "sad", "P2": "happy"}}
+            moods = {"P1": "sad strong", "P2": "happy subtle"}
+            answer = {"semantic_answer": "", "emotion": "sad", "person_emotions": moods}
             return VlmResponse(text="", structured=answer, model="m", provider="fake", latency_ms=1.0)
 
     def scene(_image: np.ndarray) -> DetPoseRawOutput:
@@ -596,12 +598,78 @@ def test_emotion_is_that_of_the_conversation_partner_and_never_guessed(robot) ->
         followed = (await r.frames(1.0)).gaze_command
         assert followed.body_box.x1 == 800
         feedback = await r.say("你看我今天心情怎么样")
-        assert feedback.emotion == "happy" and set(feedback.person_emotions.values()) == {"neutral", "happy"}
+        assert (feedback.emotion, feedback.emotion_intensity) == ("happy", "subtle")
+        assert set(feedback.person_emotions.values()) == {"neutral", "happy"}
         facing["right"] = False
         await r.frames(4.0)
-        assert (await r.say("现在呢")).emotion == "neutral"
+        feedback = await r.say("现在呢")
+        assert (feedback.emotion, feedback.emotion_intensity) == ("neutral", None)
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def mood(robot):
+    """``await mood(written, yaw_deg)``: what is reported when the model writes this about a person for 5 s."""
+    now = {"written": "neutral", "yaw_deg": 0.0}
+
+    class _Moody(FakeVlmClient):
+        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+            answer = {"semantic_answer": "", "person_emotions": {"P1": now["written"]}}
+            return VlmResponse(text="", structured=answer, model="m", provider="fake", latency_ms=1.0)
+
+    def scene(_image: np.ndarray) -> DetPoseRawOutput:
+        keypoints = _synthetic_keypoints_for_box(BODY, yaw_deg=now["yaw_deg"])
+        return DetPoseRawOutput(people=[RawPersonDetPose(BODY, 0.93, keypoints)])
+
+    r = robot(_Moody(), scene=scene)
+
+    async def reported(written: str, yaw_deg: float = 0.0, *, seconds: float = 5.0) -> tuple[str, str | None]:
+        now.update(written=written, yaw_deg=yaw_deg)
+        await r.frames(seconds, fps=4)
+        feedback = await r.say(f"第{len(r.heard)}句")
+        assert list(feedback.person_emotions.values()) == [feedback.emotion]
+        return feedback.emotion, feedback.emotion_intensity
+
+    return reported
+
+
+def test_being_busy_shows_in_what_somebody_does_the_rest_only_in_the_face(mood) -> None:
+    async def run() -> None:
+        assert await mood("focused strong", 60.0) == ("focused", "strong")
+        assert await mood("happy strong", 60.0) == ("neutral", None)
+        assert await mood("focused strong") == ("neutral", None)  # looks at the robot, so not busy elsewhere
+        assert await mood("curious") == ("curious", "moderate")
+        assert await mood("neutral strong") == ("neutral", None)
+        assert await mood("angry strong") == ("neutral", None)  # not one of the known words
+
+    asyncio.run(run())
+    assert all(word in SYSTEM_PROMPT_V3 for word in (*EMOTION_ZH, *INTENSITY_ZH))
+
+
+def test_annoyance_counts_only_when_two_looks_in_a_row_see_it(mood) -> None:
+    async def run() -> None:
+        assert await mood("annoyed strong", seconds=0.5) == ("neutral", None)
+        assert await mood("annoyed strong", seconds=0.5) == ("neutral", None)  # still the same moment
+        assert await mood("annoyed strong") == ("annoyed", "strong")
+        assert await mood("annoyed subtle") == ("annoyed", "subtle")
+        for something_else in ("happy", "neutral", "focused"):
+            assert (await mood(something_else))[0] != "annoyed"
+            assert await mood("annoyed", seconds=0.5) == ("neutral", None), something_else
+            assert await mood("annoyed", 60.0) == ("neutral", None)  # a hidden face proves nothing ...
+            assert await mood("annoyed") == ("annoyed", "moderate")  # ... either way
+
+    asyncio.run(run())
+
+
+def test_annoyance_is_confirmed_for_each_person_and_not_with_an_old_look() -> None:
+    seen = AnnoyanceCheck().may_report
+    assert not seen("a", "annoyed", 10_000)
+    assert not seen("b", "annoyed", 11_500)
+    assert seen("a", "annoyed", 12_000) and not seen("b", "annoyed", 12_000)
+    assert seen("a", "annoyed", 50_000)
+    assert not seen("a", "annoyed", 100_000)
+    assert seen("a", "annoyed", 97_000)  # questions are answered with a picture from a little earlier
 
 
 def test_sound_direction_counts_as_fresh_whatever_the_robots_clock_says(robot) -> None:

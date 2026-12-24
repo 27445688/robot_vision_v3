@@ -636,11 +636,15 @@ def test_passing_motion_vlm_mark_translation_and_emotion_visibility_guard() -> N
     from vision_v3.attention.engine import MultiPersonAttentionEngine
     from vision_v3.config import HostCalibrationConfig, RobotProfile, SemanticVlmConfig
     from vision_v3.core.types import WorldSnapshot
-    from vision_v3.semantic.service import EMOTION_ZH, UnifiedSemanticService, emotion_to_zh
+    from vision_v3.semantic.service import EMOTION_ZH, INTENSITY_ZH, UnifiedSemanticService, emotion_to_zh
     from vision_v3.semantic.vlm_client import FakeVlmClient
 
-    # 1. All 7 canonical emotions map cleanly to Chinese labels
-    assert len(EMOTION_ZH) == 7
+    # 1. The emotions and intensities are the ones the brain knows, and have Chinese labels
+    assert set(EMOTION_ZH) == {
+        "happy", "surprised", "curious", "focused", "tired", "sad", "annoyed", "confused", "neutral"
+    }
+    assert set(INTENSITY_ZH) == {"subtle", "moderate", "strong"}
+    assert emotion_to_zh("happy", "strong") == "开心·强烈" and emotion_to_zh(None) == "-"
     assert emotion_to_zh("neutral") == "平静"
     assert emotion_to_zh("happy") == "开心"
     assert emotion_to_zh("curious") == "好奇"

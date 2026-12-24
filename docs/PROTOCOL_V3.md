@@ -243,6 +243,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
   "semantic_answer": "杯子是浅蓝色的，杯身有白色条纹。",
   "scene_summary": "中间穿黑衣服的人（张三）坐在桌前，右手举着一个浅蓝色陶瓷杯，正对镜头微笑。桌上有一台笔记本电脑和一本书，背景是书架。",
   "emotion": "happy",
+  "emotion_intensity": "moderate",
   "person_emotions": {"person_1": "happy"},
   "people": [],
   "events": ["object_presented:person_1:cup"],
@@ -254,7 +255,16 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 - `trigger`：`asr`、`directive`、`scene_change`、`heartbeat`，含义见[架构文档第 6 节](ARCHITECTURE_V3.md#6-慢层什么时候看图semantictriggerpysessionlook_slotpy)。
 - `semantic_answer`：30 字以内。有人提问时是直接回答，用户的话与画面无关时为空；没人提问但画面有变化时，用一句话说明变化；定时刷新（`heartbeat`）时为空。
 - `scene_summary`：60–100 字的画面描述，写的是事实，由大脑用自己的口吻说出来。
-- `emotion`：正在对话的那个人的情绪；`person_emotions` 是每个人的情绪。取值为 `happy`、`neutral`、`curious`、`surprised`、`sad`、`confused`、`tired`，看不清脸时为 `neutral`。
+- `emotion`：正在对话的那个人的情绪；`person_emotions` 是每个人的情绪。共 9 种：
+
+  | 取值 | 含义 | 什么时候给出 |
+  | :--- | :--- | :--- |
+  | `happy`、`curious`、`surprised`、`sad`、`confused`、`tired` | 开心、好奇、惊讶、难过、困惑、疲惫 | 看得清脸，且表情明确 |
+  | `focused` | 专注：盯着屏幕、书本或手机做事 | 看动作，侧脸、低头也会给出；头正对机器人时不会 |
+  | `annoyed` | 烦躁：明显不耐烦或生气 | 看得清脸，且连续两次看图（相隔至少 2 秒）都这么认为；在那之前为 `neutral` |
+  | `neutral` | 平静 | 其他情况，包括看不清脸 |
+
+- `emotion_intensity`：`emotion` 有多明显，`subtle`（细微）、`moderate`（明显）或 `strong`（强烈）。`emotion` 为 `neutral` 或没有时为空。
 - `label`：描述里怎么称呼这个人。认识的写姓名，不认识的写位置，例如“左边的人”“左边第二个人”。
 - `people` 与 `active_speaker` 结构相同，列出画面中的所有人，示例中从略。
 - `addressed_to_robot` 和 `deictic_target` 的 `probability` 是规则打分，不是校准过的概率。
