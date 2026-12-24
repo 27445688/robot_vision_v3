@@ -489,6 +489,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 f"JSON={summary['quality']['strict_json_rate']*100:.1f}% "
                 f"Bind={summary['quality']['local_name_bind_rate']*100:.1f}% "
                 f"PE={summary['quality']['person_emotions_complete_rate']*100:.1f}% "
+                f"AllFields={summary['quality']['all_4_fields_rate']*100:.1f}% "
                 f"Summary={summary['quality']['avg_summary_chars']:.0f}chars",
                 flush=True,
             )

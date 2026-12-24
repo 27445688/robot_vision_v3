@@ -29,7 +29,7 @@ from vision_v3.inference.backends import (
     _synthetic_keypoints_for_box,
 )
 from vision_v3.inference.pool import SharedGpuInferencePool
-from vision_v3.semantic.service import UnifiedSemanticService
+from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
 from vision_v3.semantic.vlm_client import FakeVlmClient, VlmResponse
 from vision_v3.session.manager import SessionManager
 
@@ -351,7 +351,7 @@ def test_completed_urgent_look_is_not_replayed_when_question_follows(robot) -> N
         assert answer.semantic_answer == "答:桌上有什么"
         assert "person_7" not in {p.person_id for p in answer.people}
         corridor.walker = None
-        await r.frames(0.3)
+        await r.frames(1.5)  # a repeated look would come after urgent_event_interval_ms
         await asyncio.sleep(0.02)
         passing_looks = [
             fb
@@ -405,6 +405,21 @@ def test_a_look_that_failed_says_so_instead_of_answering(robot) -> None:
 
         r.now_ms += 5000  # the camera has been silent for five seconds
         assert (await r.say("你现在看到了什么")).error == "no_frame"
+
+    asyncio.run(run())
+
+
+def test_every_kind_of_question_is_one_the_system_prompt_asks_to_answer(robot) -> None:
+    """On the real model, 9 of 11 questions under a heading the system prompt did not mention stayed unanswered."""
+    vlm = _Vlm()
+    r = robot(vlm)
+
+    async def run() -> None:
+        await r.frames(1.0)
+        for ask, question in ((r.say, "你看到了什么"), (r.ask, "左边有什么")):
+            await ask(question)
+            heading = next(line for line in vlm.prompts[-1].splitlines() if line.endswith(question)).split("：")[0]
+            assert f"“{heading}”" in SYSTEM_PROMPT_V3
 
     asyncio.run(run())
 
