@@ -16,14 +16,21 @@ class LookSlot(Generic[T]):
 
     def __init__(self) -> None:
         self._task: asyncio.Task[T] | None = None
+        self._question = False
 
     @property
     def busy(self) -> bool:
         return self._task is not None and not self._task.done()
 
-    def start(self, look: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    @property
+    def answering(self) -> bool:
+        """Somebody is waiting for the running look, so only another question may replace it."""
+        return self.busy and self._question
+
+    def start(self, look: Coroutine[Any, Any, T], *, question: bool = False) -> asyncio.Task[T]:
         if self._task is not None:
             self._task.cancel()
+        self._question = question
         self._task = asyncio.ensure_future(look)
         return self._task
 

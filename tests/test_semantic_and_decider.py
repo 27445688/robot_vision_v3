@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from vision_v3.attention.engine import MultiPersonAttentionEngine
 from vision_v3.config import (
@@ -159,6 +160,44 @@ def test_draw_marks_pil_fallback_handles_bgr_and_grayscale() -> None:
     assert np.any((out_gray[:, :, 0] == 255) & (out_gray[:, :, 1] == 0) & (out_gray[:, :, 2] == 255))
 
 
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        # Described already, whatever the noun
+        ("穿蓝衣的姑娘【1】在看书", "穿蓝衣的姑娘在看书"),
+        ("戴眼镜的小伙【1】和穿花裙子的阿姨【2】", "戴眼镜的小伙和穿花裙子的阿姨"),
+        ("左侧人物【1】在看书，她【1】很专注", "左侧人物在看书，她很专注"),
+        ("穿黑衣服的男子P1在看书", "穿黑衣服的男子在看书"),
+        ("画面里有两个人【1】【2】。", "画面里有两个人。"),
+        ("画面里有两个人【1】和【2】，都在看书", "画面里有两个人，都在看书"),
+        # Half described
+        ("穿黑衣的【1】在看书", "穿黑衣的人在看书"),
+        ("左边【1】在看书", "左边的人在看书"),
+        ("画面左侧的P1手里拿着杯子", "画面左侧的人手里拿着杯子"),
+        # Not described: the tag is all there is
+        ("【1】和【2】在聊天", "左边的人和右边的人在聊天"),
+        ("右边穿米色开衫的人【2】看着【1】微笑", "右边穿米色开衫的人看着左边的人微笑"),
+        ("右边的人【2】看着左边的人【1】，【1】在挥手", "右边的人看着左边的人，左边的人在挥手"),
+        ("【1】在看书，【1】也在笑", "左边的人在看书，也在笑"),
+        # A noun no list contains still leaves a readable sentence
+        ("戴墨镜的歌星【1】在看书", "戴墨镜的歌星（左边的人）在看书"),
+        ("【7】不存在", "不存在"),
+    ],
+)
+def test_people_nobody_knows_are_referred_to_in_plain_words(written: str, read: str) -> None:
+    box = Box(0, 0, 9, 9)
+    marks = [Mark(1, "p1", None, box, "画面左边"), Mark(2, "p2", None, box, "画面右边")]
+    assert bind_names(written, marks) == (read, set())
+
+
+def test_known_people_are_named_once_and_never_get_lost() -> None:
+    box = Box(0, 0, 9, 9)
+    marks = [Mark(1, "p1", "张三", box, "画面左边"), Mark(2, "p2", None, box, "画面右边")]
+    text = "左边穿灰毛衣的人【1】在挥手，右边穿米色开衫的人【2】看着【1】微笑"
+    assert bind_names(text, marks) == ("左边穿灰毛衣的人（张三）在挥手，右边穿米色开衫的人看着张三微笑", {1})
+    assert bind_names("画面里有两个人【1】【2】。", marks) == ("画面里有两个人（张三、右边的人）。", {1})
+
+
 def _snapshot_at(ts_ms: int, *person_ids: str) -> WorldSnapshot:
     img = np.zeros((48, 64, 3), dtype=np.uint8)
     people = [Person3D(pid, None, Box(0, 0, 32, 48), 0.9) for pid in person_ids]
@@ -252,6 +291,41 @@ def test_event_raised_during_debounce_or_inflight_call_is_not_lost() -> None:
     policy = new_policy()
     policy.evaluate_frame(_snapshot_at(10_300, *both), ["person_entered:person_2"], thresholds=thresholds)
     assert not policy.evaluate_frame(_snapshot_at(11_300, "person_1"), [], thresholds=thresholds).should_run
+
+
+def test_urgent_events_keep_their_distance_and_expire() -> None:
+    thresholds = SemanticTriggerThresholds()
+    policy = SemanticTriggerPolicy()
+
+    def at(ts_ms: int, *events: str, **state: bool):
+        return policy.evaluate_frame(_snapshot_at(ts_ms, "person_1", "person_2"), list(events), thresholds=thresholds, **state)
+
+    assert at(10_000, "person_waving:person_1").should_run
+    assert not at(10_400, "person_waving:person_2").should_run  # one second between urgent looks
+    second = at(11_000)
+    assert second.events == ("person_waving:person_2",) and second.view.frame.device_ts_ms == 10_400
+
+    # The next one has to wait for a running urgent look, but not for an ordinary one
+    assert not at(12_500, "person_passing:person_1:moving_left", busy=True, interruptible=True).should_run
+    assert at(12_600).should_run
+    assert at(20_000, "person_entered:person_1").should_run
+    assert at(20_100, "person_waving:person_1", busy=True, interruptible=True).events == (
+        "person_waving:person_1",
+        "person_entered:person_1",
+    )
+
+    # What a question's frame shows is covered by its answer; what it interrupted and does not show is made up for
+    at(30_000, "person_waving:person_2", busy=True)
+    policy.question_asked(30_100)
+    policy.shown_to_model(["person_waving:person_2"], 30_100)
+    assert not at(31_500, "person_waving:person_2").should_run
+    assert at(40_000, "person_passing:person_2:moving_left").should_run
+    policy.question_asked(40_200)
+    assert not at(40_300, busy=True).should_run
+    assert at(41_100).events == ("person_passing:person_2:moving_left",)
+
+    at(50_000, "person_passing:person_1:moving_right", busy=True)
+    assert not at(55_100).events  # five seconds later it is no longer news
 
 
 def test_deferred_newcomer_event_reaches_vlm_prompt_and_feedback(tmp_path: Path) -> None:

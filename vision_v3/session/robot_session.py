@@ -528,20 +528,22 @@ class RobotSession:
             attention.events,
             thresholds=cal.semantic_trigger,
             busy=self._looks.busy or self.semantic_service.background_full,
+            interruptible=self._looks.busy and not self._looks.answering,
         )
-        if trig.should_run and trig.trigger is not None:
+        if trig.should_run and trig.trigger is not None and trig.view is not None:
             # Lead with the events that caused this look: they may have been raised a few frames ago
-            events = [*trig.events, *(e for e in attention.events if e not in trig.events)]
-            look = self._looks.start(self._look(snapshot, trigger=trig.trigger, events=events))
+            view = trig.view
+            events = [*trig.events, *(e for e in view.attention.events if e not in trig.events)]
+            look = self._looks.start(self._look(view, trigger=trig.trigger, events=events))
             if self.semantic_service.config.async_frame_semantic:
                 span.record("semantic_ms", 0.0)
-                self._semantic_inflight = asyncio.create_task(self._deliver_background(look, snapshot))
+                self._semantic_inflight = asyncio.create_task(self._deliver_background(look, view))
             else:
                 with span.measure("semantic_ms"):
                     feedback = await self._looks.result(look)
                 if feedback is not None:
-                    self._last_feedback = feedback
-                    await self._broadcast_feedback(snapshot, feedback, trig.trigger)
+                    self._last_feedback, feedback_snapshot = feedback, view
+                    await self._broadcast_feedback(view, feedback, trig.trigger)
         else:
             span.record("semantic_ms", 0.0)
 
@@ -616,7 +618,7 @@ class RobotSession:
     async def _deliver_background(self, look: asyncio.Task[VisionFeedback], snapshot: WorldSnapshot) -> None:
         feedback = await self._looks.result(look)
         if feedback is None:
-            return  # a question took over; its answer describes the scene just as well
+            return  # a question or something urgent took over
         self._last_feedback = feedback
         delivered = False
         if self._on_async_feedback is not None:
@@ -658,6 +660,9 @@ class RobotSession:
         )
         exchange = [now_ms, question, ""]
         self._exchanges.append(exchange)
+        newest = self.frame_ring.latest()
+        frame_now_ms = newest.frame.device_ts_ms if newest is not None else 0
+        self.trigger_policy.question_asked(frame_now_ms)
 
         async def look() -> VisionFeedback:
             nonlocal view
@@ -665,13 +670,12 @@ class RobotSession:
                 view = await self._still_view_after(taken_after_ms)
             if view is None:
                 return self._no_frame_feedback(source, asr, directive)
-            newest = self.frame_ring.latest() or view
-            self.trigger_policy.question_asked(newest.frame.device_ts_ms)
+            self.trigger_policy.shown_to_model(view.attention.events, frame_now_ms)
             return await self._look(
                 view, trigger=source, asr=asr, directive=directive, speaker=speaker, previous=previous
             )
 
-        feedback = await self._looks.result(self._looks.start(look()))
+        feedback = await self._looks.result(self._looks.start(look(), question=True))
         if feedback is None:
             return None
         exchange[2] = feedback.semantic_answer

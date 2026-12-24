@@ -219,7 +219,9 @@ _RETIRED_TRIGGER_KEYS = {"visual_trigger_keywords", "hand_raised_vlm_cooldown_ms
 
 class SemanticTriggerThresholds(StrictModel):
     # Background looks: at most one per min_event_interval_ms when something changes, else one per
-    # heartbeat_interval_ms while somebody is there
+    # heartbeat_interval_ms while somebody is there. Waving and hurrying past do not wait for that,
+    # they only keep urgent_event_interval_ms between each other
+    urgent_event_interval_ms: int = Field(default=1000, ge=0)
     min_event_interval_ms: int = Field(default=3000, ge=0)
     heartbeat_interval_ms: int = Field(default=15000, ge=500)
     # An event that already woke the VLM counts as new again only after this long without being seen

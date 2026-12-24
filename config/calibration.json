@@ -76,6 +76,7 @@
     }
   },
   "semantic_trigger": {
+    "urgent_event_interval_ms": 1000,
     "min_event_interval_ms": 3000,
     "heartbeat_interval_ms": 15000,
     "event_rearm_ms": 3000,

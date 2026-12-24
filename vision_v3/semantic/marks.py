@@ -22,8 +22,20 @@ _TAG = re.compile(
 )
 _MARKUP = re.compile(r"[*#`]+")
 _BULLET = re.compile(r"^\s*(?:[-•·]|\d+[.、)）])\s*")
-# "穿黑衣服的男子【1】": a tag right after one of these follows a description that already names the person
-_PERSON_NOUN_ENDS = frozenset("人子士性生者孩童友年女男员客")
+# What stands before a tag decides which words replace it for somebody nobody knows by name:
+# "穿黑衣服的姑娘【1】", also "P1【1】": the person has been named already
+_PERSON_NOUN = re.compile(
+    r"(?:[人子士性生者孩童友年女男员客娘伙姨叔伯爷奶妈爸哥姐弟妹婆公嫂婶舅姑太师亲侣妻夫妇民众娃们他她]"
+    r"|人物|[身背人]影|[同伙玩]伴|宝宝|用户|同事|家长|对方|主播|模特|P\d{1,2})$"
+)
+# "左边【1】": a clause that has only given the place so far
+_PLACE_ONLY = re.compile(
+    r"(?:^|[，。；：、！？\s])(?:画面|镜头)?(?:[最偏靠]?[左右中前后远近旁](?:[边侧方间央处面排]|[上下]?角)){1,2}$"
+)
+_CLAUSE_START = frozenset("，。；：、！？,.;:!? \n（(【[】]")
+_CONNECTORS = frozenset("和与跟及同对向朝给把被让由从比看着到见是有为了在近而")  # "看着【1】": the tag is the object
+# "两个人【1】【2】": one noun for several tags
+_TAG_GROUP = re.compile(r"(?<=[人们])(?:[【\[〔［]\s*P?\d{1,2}\s*[】\]〕］][、和与及]?){2,}(?<![、和与及])")
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,15 +190,35 @@ def draw_marks(image_bgr: np.ndarray, marks: list[Mark]) -> np.ndarray:
     return canvas
 
 
-def bind_names(text: str, marks: list[Mark]) -> tuple[str, set[int]]:
-    """Replace ``【1】`` / ``[P1]`` / bare ``P1`` tags with whom they stand for, on first mention.
+def _refer_to(mark: Mark, before: str, *, understood: bool) -> str:
+    """The words for a person that go with the text ``before``; ``understood`` if the subject may be omitted."""
+    if _PERSON_NOUN.search(before):
+        return ""
+    if before.endswith("的"):
+        return "人"
+    if _PLACE_ONLY.search(before):
+        return mark.label.removeprefix(mark.side.removeprefix("画面"))
+    if not before or before[-1] in _CLAUSE_START:
+        return "" if understood else mark.label
+    return mark.label if before[-1] in _CONNECTORS else f"（{mark.label}）"
 
-    A known person becomes ``（name）``. An unknown one becomes e.g. ``左边的人``, unless the tag
-    follows a description of them (``穿黑衣服的男子【1】``), which needs no addition. Repeated and
-    hallucinated tags are dropped. Returns the text and the numbers of the names used.
+
+def bind_names(text: str, marks: list[Mark]) -> tuple[str, set[int]]:
+    """Replace ``【1】`` / ``[P1]`` / bare ``P1`` tags with whom they stand for.
+
+    The first mention of a known person becomes ``（name）``. Everybody else is referred to by where
+    they are, unless the text has described them already. Hallucinated tags are dropped. Returns
+    the text and the numbers of the names used.
     """
     by_number = {m.number: m for m in marks}
     mentioned: set[int] = set()
+
+    def replace_group(match: re.Match[str]) -> str:
+        numbers = [int(n) for n in re.findall(r"\d+", match.group(0)) if int(n) in by_number]
+        mentioned.update(numbers)
+        if not any(by_number[n].name for n in numbers):
+            return ""
+        return f"（{'、'.join(by_number[n].label for n in numbers)}）"
 
     def replace(match: re.Match[str]) -> str:
         bracketed = match.group(1) is not None
@@ -196,14 +228,13 @@ def bind_names(text: str, marks: list[Mark]) -> tuple[str, set[int]]:
             return "" if bracketed else match.group(0)
         first = num not in mentioned
         mentioned.add(num)
-        if not first:
-            return "" if bracketed else mark.label
-        if mark.name:
+        if first and mark.name:
             return f"（{mark.name}）"
-        described = bracketed and match.string[: match.start()][-1:] in _PERSON_NOUN_ENDS
-        return "" if described else mark.label
+        # "【1】在看书，【1】也在笑" stays clear without a second subject while nobody else has come up
+        understood = bracketed and not first and mentioned == {num}
+        return _refer_to(mark, match.string[: match.start()], understood=understood)
 
-    bound = _TAG.sub(replace, text or "")
+    bound = _TAG.sub(replace, _TAG_GROUP.sub(replace_group, text or ""))
     return bound, {num for num in mentioned if by_number[num].name}
 
 

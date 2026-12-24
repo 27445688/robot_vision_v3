@@ -126,7 +126,7 @@ scripts\start_vision_v3_5090.bat --with-qwen4
 
 - 切换到双目：启动前执行 `set SERVER_CONFIG=config\server.5090_full_gpu.json`，并在机器人登记表里填写真实标定。
 - 常驻运行：`scripts\run_watchdog_5090.bat` 负责崩溃重启，`scripts\install_autostart_5090.bat` 注册开机自启。令牌等本地设置写在 `runtime_state\env.5090.bat`，该目录不进 git。
-- 用真实视频验证：`python -m vision_v3 replay --video 你的视频.mp4`，输出指标报告和标注视频。
+- 用真实视频验证：`python -m vision_v3 replay --video 你的视频.mp4`，输出指标报告和标注视频。加上 `--async-semantic --realtime-pacing` 会按真实速度播放，能看出提问、挥手的实际响应时间。
 
 ### 从 LiveKit 取画面
 

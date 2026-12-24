@@ -402,6 +402,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             "| :--- | :--- |",
             f"| VLM 触发次数 / 成功次数 | `{vlm['calls']}` / `{vlm['succeeded']}` |",
             f"| VLM 耗时 P50 / P95 / Max | `{vlm['vlm_ms']['p50']} / {vlm['vlm_ms']['p95']} / {vlm['vlm_ms']['max']} ms` |",
+            f"| 挥手、快速走过：检测到 / 有描述 / 漏掉 | `{vlm['urgent']['raised']}` / `{vlm['urgent']['described']}` / `{vlm['urgent']['missed']}` |",
+            f"| 从画面出现到给出描述 P50 / 最慢 | `{vlm['urgent']['wait_ms']['p50']} / {vlm['urgent']['wait_ms']['max']} ms` |",
             f"| 本地姓名绑定命中次数 | `{vlm['name_bind_hits']}` |",
             f"| 情绪输出分布（{len(EMOTION_ZH)}类） | `{emo_dist_zh}` |",
             "",
@@ -543,6 +545,14 @@ async def run_video_replay(
             vlm_name_bind_hits = 0
             emotion_counts: Counter[str] = Counter()
             person_emotions_hits = 0
+            questions: dict[asyncio.Task[VisionFeedback | None], str] = {}
+
+            # Waving and hurrying past have to be described promptly, so the report says how promptly
+            urgent_total = 0
+            urgent_open: dict[str, float] = {}  # not described yet -> when the first frame showing it came in
+            urgent_seen_s: dict[str, float] = {}  # last video time at which it was visible
+            urgent_waits_ms: list[float] = []
+            rearm_s = sess.calibration_store.current.semantic_trigger.event_rearm_ms / 1000.0
 
             people_per_frame: list[int] = []
             unique_tracks: set[str] = set()
@@ -684,6 +694,8 @@ async def run_video_replay(
                     vlm_calls += 1
                     vms = float(fb.timings_ms.get("vlm_ms", 0.0))
                     if fb.status == "ok":
+                        for event in urgent_open.keys() & set(fb.events):
+                            urgent_waits_ms.append(round((time.perf_counter() - urgent_open.pop(event)) * 1000, 1))
                         vlm_succeeded += 1
                         vlm_ms_samples.append(round(vms, 2))
                     if fb.emotion:
@@ -714,6 +726,18 @@ async def run_video_replay(
                         }
                     )
 
+                for event in step.attention.events:
+                    if event.startswith(("person_waving:", "person_passing:")):
+                        if t_video_s - urgent_seen_s.get(event, float("-inf")) > rearm_s:
+                            urgent_open[event] = tf0
+                            urgent_total += 1
+                        urgent_seen_s[event] = t_video_s
+
+                for question in [q for q in questions if q.done()]:
+                    label, answer = questions.pop(question), question.result()
+                    if answer is not None:
+                        _record_vlm(answer, [label])
+
                 if step.feedback is not None:
                     _record_vlm(step.feedback, step.feedback.events)
                 else:
@@ -742,18 +766,23 @@ async def run_video_replay(
                 for ev in asr_events:
                     if not ev["fired"] and t_video_s >= ev["t_s"]:
                         ev["fired"] = True
-                        asr_fb = await sess.handle_asr(
-                            AsrEvent(
-                                robot_id=robot_id,
-                                utterance_id=ev["utterance_id"],
-                                text=ev["text"],
-                                is_final=True,
-                                speech_started_ago_ms=None if ev["speech_s"] is None else round(ev["speech_s"] * 1000),
-                                speech_ended_ago_ms=None if ev["speech_s"] is None else 0,
+                        label = f"asr:{ev['text'][:20]}"
+                        question = asyncio.create_task(
+                            sess.handle_asr(
+                                AsrEvent(
+                                    robot_id=robot_id,
+                                    utterance_id=ev["utterance_id"],
+                                    text=ev["text"],
+                                    is_final=True,
+                                    speech_started_ago_ms=None if ev["speech_s"] is None else round(ev["speech_s"] * 1000),
+                                    speech_ended_ago_ms=None if ev["speech_s"] is None else 0,
+                                )
                             )
                         )
-                        if asr_fb is not None:
-                            _record_vlm(asr_fb, [f"asr:{ev['text'][:20]}"])
+                        if not sync_semantic:
+                            questions[question] = label  # the video goes on while the model answers
+                        elif (asr_fb := await question) is not None:
+                            _record_vlm(asr_fb, [label])
 
                 if writer is not None:
                     ann = _draw_annotated_frame(
@@ -772,6 +801,9 @@ async def run_video_replay(
                     if rem > 0:
                         await asyncio.sleep(rem)
 
+            for question, label in questions.items():
+                if (answer := await question) is not None:
+                    _record_vlm(answer, [label])
             # Flush any trailing async semantic task when running with --async-semantic
             if sess._semantic_inflight is not None and not sess._semantic_inflight.done():
                 try:
@@ -864,6 +896,15 @@ async def run_video_replay(
                     "name_bind_hits": vlm_name_bind_hits,
                     "emotion_counts": dict(emotion_counts),
                     "person_emotions_hits": person_emotions_hits,
+                    "urgent": {
+                        "raised": urgent_total,
+                        "described": len(urgent_waits_ms),
+                        "missed": sorted(urgent_open),
+                        "wait_ms": {
+                            "p50": _percentile(urgent_waits_ms, 50),
+                            "max": max(urgent_waits_ms, default=None),
+                        },
+                    },
                 },
                 "timeline": timeline,
                 "annotated_video": str(annotated_path) if annotated_path is not None else None,

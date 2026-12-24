@@ -354,7 +354,7 @@ def test_p0_p2_bind_names_preserves_unnamed_subjects_and_dedups() -> None:
         Mark(number=2, person_id="person_2", name=None, box=Box(200, 10, 300, 200), side="画面中间"),
     ]
     out, used = bind_names("办公室内，【1】和【2】正在办公桌前工作，【1】看了看屏幕，【9】不存在。", marks)
-    assert out == "办公室内，左边的人和中间的人正在办公桌前工作，看了看屏幕，不存在。"
+    assert out == "办公室内，左边的人和中间的人正在办公桌前工作，左边的人看了看屏幕，不存在。"
     assert used == set()
 
     out_dedup, _ = bind_names("P1【1】在看书，【2】也在看。", marks)
@@ -550,6 +550,9 @@ def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path:
     cfg_path = tmp_path / "server.async_mono.json"
     cfg_path.write_text(json.dumps(base_srv, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    questions = tmp_path / "questions.jsonl"
+    questions.write_text('{"t_s": 1.0, "speech_s": 0.5, "text": "你看到了什么"}\n', encoding="utf-8")
+
     # 1. Exact --sample-fps 12 on 15 FPS video (30 frames -> 24 frames, NOT 30!) + --async-semantic trailing flush!
     rep = asyncio.run(
         run_video_replay(
@@ -558,6 +561,7 @@ def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path:
             calibration_path=root / "config" / "calibration.json",
             robots_path=root / "config" / "robots.example.json",
             sample_fps=12.0,
+            asr_script_path=questions,
             output_dir=tmp_path / "out_12fps",
             annotate=False,
             sync_semantic=False,  # exercises --async-semantic tuple unpack!
@@ -565,6 +569,8 @@ def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path:
     )
     assert rep["video"]["sample_fps"] == 12.0
     assert rep["video"]["frames_processed"] == 24
+    assert rep["vlm_summary"]["urgent"] == {"raised": 0, "described": 0, "missed": [], "wait_ms": {"p50": None, "max": None}}
+    assert [row["events"] for row in rep["timeline"] if row["trigger"] == "asr"] == [["asr:你看到了什么"]]
 
     # 2. Markdown timeline preserves ALL VLM rows even when non-VLM events exceed 120 rows
     fake_tl = [

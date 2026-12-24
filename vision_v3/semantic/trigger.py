@@ -19,10 +19,28 @@ _TRIGGER_EVENT_PREFIXES = (
     "person_passing:",
     "object_presented:",
 )
+# Over within a second or two. They are looked at right away, on the frame that shows them: by the
+# time a later look came round, the hand would be down and the passer-by gone.
+_URGENT_EVENT_PREFIXES = ("person_waving:", "person_passing:")
+_URGENT_EXPIRES_MS = 5_000  # after that it is no longer news
 
 
 def _worth_a_look(event: str) -> bool:
     return event.startswith(_TRIGGER_EVENT_PREFIXES) and not event.endswith(":eyes_closed")
+
+
+def _urgent(event: str) -> bool:
+    return event.startswith(_URGENT_EVENT_PREFIXES)
+
+
+def _person_of(event: str) -> str:
+    return event.split(":", 2)[1]  # "<kind>:<person_id>[:<detail>]"
+
+
+def _since(earlier_ms: int | None, now_ms: int) -> float:
+    if earlier_ms is None or now_ms < earlier_ms:  # never, or the clock was reset
+        return float("inf")
+    return now_ms - earlier_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +49,7 @@ class SemanticTriggerDecision:
     trigger: Literal["asr", "scene_change", "heartbeat"] | None = None
     reason: str = ""
     events: tuple[str, ...] = ()  # events this look answers, some possibly raised on earlier frames
+    view: WorldSnapshot | None = None  # the frame to look at
 
 
 class SemanticTriggerPolicy:
@@ -38,13 +57,28 @@ class SemanticTriggerPolicy:
 
     def __init__(self) -> None:
         self._last_look_ms: int | None = None
+        self._last_urgent_ms: int | None = None
         self._answered: deque[str] = deque(maxlen=32)
-        self._pending_events: list[str] = []  # raised, but no look has covered them yet
+        # Both map an event to the frame that raised it
+        self._pending: dict[str, WorldSnapshot] = {}  # no look has covered them yet
+        self._running: dict[str, WorldSnapshot] = {}  # covered by the background look in progress
         self._handled_events: dict[str, int] = {}  # event -> last device_ts_ms at which it was seen
 
     def question_asked(self, now_ms: int) -> None:
-        """An answer describes the scene as well, so it restarts the background interval."""
+        """An answer describes the scene as well, so it restarts the background interval.
+
+        A background look that it interrupts is made up for only if it was about something urgent.
+        """
         self._last_look_ms = now_ms
+        interrupted = {event: seen_in for event, seen_in in self._running.items() if _urgent(event)}
+        self._pending = {**interrupted, **self._pending}
+        self._running = {}
+
+    def shown_to_model(self, events: list[str], now_ms: int) -> None:
+        """The frame chosen for a question shows these events, so they need no look of their own."""
+        for event in events:
+            if self._pending.pop(event, None) is not None:
+                self._handled_events[event] = now_ms
 
     def evaluate_asr(self, asr: AsrEvent, *, thresholds: SemanticTriggerThresholds) -> SemanticTriggerDecision:
         """Look for every finished sentence, whatever it is about.
@@ -68,31 +102,51 @@ class SemanticTriggerPolicy:
         *,
         thresholds: SemanticTriggerThresholds,
         busy: bool = False,
+        interruptible: bool = False,
     ) -> SemanticTriggerDecision:
         """Wake the large model once per event occurrence, not once per frame on which it is visible.
 
         ``events`` describes the current frame, so an ongoing wave or a held object is listed on
-        every frame. While ``busy``, events stay pending and are covered by the next look.
+        every frame. While ``busy``, events stay pending and are covered by the next look; only
+        something urgent may take over, and only while it is a background look that is running
+        (``interruptible``).
         """
         now_ms = snapshot.frame.device_ts_ms
+        if not interruptible:
+            self._running = {}
         self._track_events(snapshot, events, now_ms, thresholds.event_rearm_ms)
-        since_last = float("inf")
-        if self._last_look_ms is not None and now_ms >= self._last_look_ms:  # else the clock was reset
-            since_last = now_ms - self._last_look_ms
 
-        if self._pending_events and since_last >= thresholds.min_event_interval_ms:
-            trigger, reason = "scene_change", self._pending_events[0]
+        urgent = next(filter(_urgent, self._pending), None)
+        if urgent is not None:
+            free = not busy or (interruptible and not any(map(_urgent, self._running)))
+            if not free or _since(self._last_urgent_ms, now_ms) < thresholds.urgent_event_interval_ms:
+                return SemanticTriggerDecision(False, reason="busy")
+            self._last_urgent_ms = now_ms
+            return self._start(now_ms, "scene_change", urgent, self._pending[urgent])
+
+        since_last = _since(self._last_look_ms, now_ms)
+        if self._pending and since_last >= thresholds.min_event_interval_ms:
+            trigger, reason = "scene_change", next(iter(self._pending))
         elif snapshot.people and since_last >= thresholds.heartbeat_interval_ms:
             trigger, reason = "heartbeat", "refresh"
         else:
             return SemanticTriggerDecision(False, reason="nothing_new")
         if busy:
             return SemanticTriggerDecision(False, reason="busy")
-        fired = tuple(self._pending_events)
-        self._pending_events = []
-        self._handled_events.update(dict.fromkeys(fired, now_ms))
+        return self._start(now_ms, trigger, reason, snapshot)
+
+    def _start(
+        self, now_ms: int, trigger: Literal["scene_change", "heartbeat"], reason: str, view: WorldSnapshot
+    ) -> SemanticTriggerDecision:
+        """Cover every waiting event whose person is in ``view``, those of an interrupted look included."""
+        waiting = {**self._running, **self._pending}
+        visible = {p.person_id for p in view.people}
+        self._running = {event: seen_in for event, seen_in in waiting.items() if _person_of(event) in visible}
+        self._pending = {event: seen_in for event, seen_in in waiting.items() if event not in self._running}
+        self._handled_events.update(dict.fromkeys(self._running, now_ms))
         self._last_look_ms = now_ms
-        return SemanticTriggerDecision(True, trigger=trigger, reason=reason, events=fired)
+        fired = sorted(self._running, key=lambda event: event != reason)  # what caused the look comes first
+        return SemanticTriggerDecision(True, trigger=trigger, reason=reason, events=tuple(fired), view=view)
 
     def _track_events(
         self, snapshot: WorldSnapshot, events: list[str], now_ms: int, rearm_ms: int
@@ -112,8 +166,16 @@ class SemanticTriggerPolicy:
                 continue
             if event in self._handled_events:
                 self._handled_events[event] = now_ms
-            elif event not in self._pending_events:
-                self._pending_events.append(event)
-        # Event format is "<kind>:<person_id>[:<detail>]"; nobody is left to describe once they are gone
+            else:
+                self._pending.setdefault(event, snapshot)
+        # Nobody is left to describe once they are gone, unless it is about how they went
         visible = {p.person_id for p in snapshot.people}
-        self._pending_events = [e for e in self._pending_events if e.split(":", 2)[1] in visible]
+        self._pending = {
+            event: seen_in
+            for event, seen_in in self._pending.items()
+            if (
+                abs(now_ms - seen_in.frame.device_ts_ms) <= _URGENT_EXPIRES_MS
+                if _urgent(event)
+                else _person_of(event) in visible
+            )
+        }

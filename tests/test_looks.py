@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 from typing import Any, Callable
 
@@ -63,6 +64,7 @@ class _Vlm(FakeVlmClient):
         self.looks: list[tuple[str, bool]] = []
         self.prompts: list[str] = []
         self.running = self.peak = 0
+        self.hold_answers: asyncio.Event | None = None  # when set, questions are answered only after this
 
     async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
         said = next((ln[6:] for ln in user_prompt.splitlines() if ln.startswith("用户刚才说：")), "background")
@@ -72,6 +74,8 @@ class _Vlm(FakeVlmClient):
         self.peak = max(self.peak, self.running)
         try:
             await asyncio.sleep(self.takes.get(said, 0.0))
+            if said != "background" and self.hold_answers is not None:
+                await self.hold_answers.wait()
         finally:
             self.running -= 1
         answer = {"semantic_answer": f"答:{said}", "scene_summary": "【1】坐在桌前", "emotion": "neutral"}
@@ -230,6 +234,102 @@ def test_question_takes_over_from_a_background_look(robot) -> None:
         assert answer.semantic_answer == "答:你看到了什么"
         await asyncio.sleep(0.35)
         assert vlm.peak == 1 and [f.trigger for f in r.heard] == ["asr"]
+
+    asyncio.run(run())
+
+
+class _Corridor:
+    """Somebody sits at the table and may wave; others may hurry past behind them."""
+
+    SEAT = Box(150, 100, 510, 700)
+
+    def __init__(self) -> None:
+        self.waving = False
+        self.walker: tuple[int, float] | None = None  # track id, distance still to go
+        self._frame = 0
+
+    def __call__(self, _image: np.ndarray) -> DetPoseRawOutput:
+        self._frame += 1
+        swing = 60 * math.sin(self._frame * 1.3) if self.waving else 0.0
+        seated = _synthetic_keypoints_for_box(self.SEAT, right_wrist_raised=self.waving, right_wrist_dx=swing)
+        people = [RawPersonDetPose(self.SEAT, 0.95, seated, track_id=1)]
+        if self.walker is not None:
+            track_id, left = self.walker
+            box = Box(left, 150, left + 180, 650)
+            people.append(RawPersonDetPose(box, 0.9, _synthetic_keypoints_for_box(box), track_id=track_id))
+            self.walker = (track_id, left - 70) if left > 70 else None
+        return DetPoseRawOutput(people=people)
+
+    async def until_event(self, robot: _Robot, kind: str) -> int:
+        """Show frames until this event is raised; returns the number of that frame."""
+        for _ in range(20):
+            if any(event.startswith(kind) for event in (await robot.frames(0.1)).attention.events):
+                await asyncio.sleep(0.02)
+                return robot._frame_id
+        raise AssertionError(f"{kind} was never raised")
+
+
+def test_waving_and_hurrying_past_are_looked_at_on_the_frame_that_shows_them(robot) -> None:
+    corridor = _Corridor()
+    r = robot(_Vlm(), scene=corridor)
+
+    async def run() -> None:
+        await r.frames(0.3)  # a look has just been taken, so anything ordinary would have to wait
+        corridor.walker = (7, 1000.0)
+        frame_id = await corridor.until_event(r, "person_passing")
+        assert (r.heard[-1].frame_id, r.heard[-1].trigger) == (frame_id, "scene_change")
+        assert r.heard[-1].events[0] == "person_passing:person_7:moving_left"
+
+        await r.frames(1.0)
+        corridor.waving = True
+        frame_id = await corridor.until_event(r, "person_waving")
+        assert (r.heard[-1].frame_id, r.heard[-1].events[0]) == (frame_id, "person_waving:person_1")
+        looks = len(r.heard)
+        await r.frames(2.0)  # still waving: that is one wave, not twenty
+        await asyncio.sleep(0.02)
+        assert len(r.heard) == looks
+
+    asyncio.run(run())
+
+
+def test_somebody_who_hurried_past_during_a_question_is_described_afterwards(robot) -> None:
+    corridor = _Corridor()
+    vlm = _Vlm()
+    r = robot(vlm, scene=corridor)
+
+    async def run() -> None:
+        vlm.hold_answers = asyncio.Event()
+        await r.frames(4.0)
+        asking = asyncio.create_task(r.say("桌上有什么"))
+        await asyncio.sleep(0)
+        corridor.walker = (7, 1000.0)
+        frame_id = await corridor.until_event(r, "person_passing")
+        while corridor.walker is not None:
+            await r.frames(0.1)
+        await r.frames(0.1)
+        vlm.hold_answers.set()
+        assert (await asking).semantic_answer == "答:桌上有什么"  # the question was not interrupted
+        assert "person_7" not in {p.person_id for p in r.session.frame_ring.latest().people}
+        await r.frames(0.1)
+        await asyncio.sleep(0.02)
+        assert r.heard[-1].frame_id == frame_id and r.heard[-1].events[0].startswith("person_passing:person_7")
+        assert "person_7" in {p.person_id for p in r.heard[-1].people}
+        assert vlm.peak == 1
+
+    asyncio.run(run())
+
+
+def test_a_wave_takes_over_from_a_background_look_and_answers_for_it(robot) -> None:
+    corridor = _Corridor()
+    vlm = _Vlm(background=0.5)
+    r = robot(vlm, scene=corridor)
+
+    async def run() -> None:
+        corridor.waving = True
+        await corridor.until_event(r, "person_waving")  # while the look at who has come is still running
+        await asyncio.sleep(0.6)
+        assert [feedback.events for feedback in r.heard] == [["person_waving:person_1", "person_entered:person_1"]]
+        assert len(vlm.looks) == 2 and vlm.peak == 1
 
     asyncio.run(run())
 
