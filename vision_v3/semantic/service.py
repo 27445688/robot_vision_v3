@@ -72,7 +72,7 @@ SYSTEM_PROMPT_V3 = (
     "你是桌面社交陪伴机器人的视觉语义与表情分析引擎。你写下看到的事实，由另一个对话模型用它自己的口吻说出来。"
     "画面中人物可能带有紫色编号框 P1、P2 等，编号框是后加的标注，不要描述它。"
     "请严格输出单行紧凑 JSON 对象（不要换行、不要缩进、不要 Markdown 代码块），仅包含四个字段："
-    "semantic_answer（30字内精准中文回答：有“用户刚才说”或“大脑定向提问”时直接回答它，它与画面无关时填空字符串；两者都没有时，用一句话说明刚发生的变化）、"
+    "semantic_answer（30字内精准中文，按用户消息里“semantic_answer 的要求”填写）、"
     "scene_summary（60到100字中文画面描述：每个人的位置、衣着、动作和手里的东西，再写主要物品和环境，用第三人称）、"
     "emotion（当前主互动者情绪，仅限 happy/neutral/curious/surprised/sad/confused/tired 之一）、"
     "person_emotions（对象，键为画面全部人物编号如 P1、P2，值为对应情绪词）。"
@@ -80,6 +80,14 @@ SYSTEM_PROMPT_V3 = (
     "情绪判断必须严格保守：只有正脸或半侧脸清晰可见且表情明确时才输出非 neutral 情绪；若人物远景模糊、侧身背对、被遮挡或看不清五官，一律输出 neutral，严禁猜测微笑或好奇。"
     "只写看得见的，看不清就写看不清，严禁编造画面中不可见的信息。"
 )
+
+
+# What belongs into semantic_answer depends on why V3 looks. The code knows that, so every look gets
+# the one instruction that applies. Given all of them as conditions, the model mixed the cases up.
+_ANSWER_THE_USER = "semantic_answer 的要求：直接回答用户刚才说的话；那句话与画面无关时填空字符串。"
+_ANSWER_THE_BRAIN = "semantic_answer 的要求：直接回答大脑的提问，不能为空；看不到就说看不到。"
+_TELL_THE_CHANGE = "semantic_answer 的要求：没有人提问，用一句话说明刚发生的变化，不能为空。"
+_NOTHING_TO_SAY = "semantic_answer 的要求：没有人提问，也没有新变化，填空字符串。"
 
 
 def summarize_person(person: Person3D, *, is_gaze_target: bool, label: str | None = None) -> PersonSummary3D:
@@ -224,6 +232,12 @@ class UnifiedSemanticService:
                 else:
                     readable_events.append(ev)
             lines.append("刚刚发生的画面变化事件：" + "，".join(readable_events))
+        if asr and asr.text.strip():
+            lines.append(_ANSWER_THE_USER)
+        elif directive and directive.question:
+            lines.append(_ANSWER_THE_BRAIN)
+        else:
+            lines.append(_TELL_THE_CHANGE if events else _NOTHING_TO_SAY)
         lines.append("请输出单行紧凑 JSON。")
         return "\n".join(lines)
 
@@ -330,7 +344,7 @@ class UnifiedSemanticService:
             asr=asr,
             directive=directive,
             active_speaker=active_speaker,
-            events=attention.events,
+            events=[] if trigger == "heartbeat" else attention.events,  # what goes on for a while is no news
             previous=previous,
         )
         try:

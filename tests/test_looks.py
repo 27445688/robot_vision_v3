@@ -409,19 +409,31 @@ def test_a_look_that_failed_says_so_instead_of_answering(robot) -> None:
     asyncio.run(run())
 
 
-def test_every_kind_of_question_is_one_the_system_prompt_asks_to_answer(robot) -> None:
-    """On the real model, 9 of 11 questions under a heading the system prompt did not mention stayed unanswered."""
+def test_the_model_is_told_what_this_look_is_for(robot) -> None:
+    """One plain instruction per look: with all cases spelled out as conditions, the real model mixed them up."""
     vlm = _Vlm()
     r = robot(vlm)
 
+    def instruction() -> str:
+        lines = [line for line in vlm.prompts[-1].splitlines() if line.startswith("semantic_answer 的要求：")]
+        assert len(lines) == 1
+        return lines[0]
+
     async def run() -> None:
-        await r.frames(1.0)
-        for ask, question in ((r.say, "你看到了什么"), (r.ask, "左边有什么")):
-            await ask(question)
-            heading = next(line for line in vlm.prompts[-1].splitlines() if line.endswith(question)).split("：")[0]
-            assert f"“{heading}”" in SYSTEM_PROMPT_V3
+        await r.frames(0.1)
+        await asyncio.sleep(0.02)
+        assert "P1刚进入画面" in vlm.prompts[-1] and "刚发生的变化，不能为空" in instruction()
+        await r.say("今天上班好累啊")
+        assert "回答用户刚才说的话" in instruction() and "与画面无关时填空字符串" in instruction()
+        await r.ask("左边有什么")
+        assert "回答大脑的提问，不能为空" in instruction()
+        await r.frames(20.0, fps=1, cup=True)  # the cup has long been held up when the refresh comes round
+        await asyncio.sleep(0.02)
+        assert r.heard[-1].trigger == "heartbeat" and "object_presented:person_1:cup" in r.heard[-1].events
+        assert "没有新变化，填空字符串" in instruction() and "刚刚发生" not in vlm.prompts[-1]
 
     asyncio.run(run())
+    assert "“semantic_answer 的要求”" in SYSTEM_PROMPT_V3
 
 
 def test_ask_vision_after_a_head_turn_waits_for_a_new_still_frame(robot) -> None:

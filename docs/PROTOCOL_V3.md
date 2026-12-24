@@ -252,7 +252,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 
 - `status`：`ok` 或 `failed`。失败时 `error` 是 `no_frame`（3 秒内没有画面）、`timeout`、`model_error` 或 `bad_output`（输出不完整），`semantic_answer` 为空，`scene_summary` 只有“画面中有1人：张三约1.3米。”这类感知摘要，没有画面时为空。
 - `trigger`：`asr`、`directive`、`scene_change`、`heartbeat`，含义见[架构文档第 6 节](ARCHITECTURE_V3.md#6-慢层什么时候看图semantictriggerpysessionlook_slotpy)。
-- `semantic_answer`：对用户这句话的直接回答，30 字以内；这句话与画面无关时为空。没人提问时，是一句话说明刚发生的变化。
+- `semantic_answer`：30 字以内。有人提问时是直接回答，用户的话与画面无关时为空；没人提问但画面有变化时，用一句话说明变化；定时刷新（`heartbeat`）时为空。
 - `scene_summary`：60–100 字的画面描述，写的是事实，由大脑用自己的口吻说出来。
 - `emotion`：正在对话的那个人的情绪；`person_emotions` 是每个人的情绪。取值为 `happy`、`neutral`、`curious`、`surprised`、`sad`、`confused`、`tired`，看不清脸时为 `neutral`。
 - `label`：描述里怎么称呼这个人。认识的写姓名，不认识的写位置，例如“左边的人”“左边第二个人”。

@@ -26,12 +26,13 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from vision_v3.config import SemanticVlmConfig
-from vision_v3.core.types import Box, HeadPose, Person3D, Vec3
+from vision_v3.contracts.messages import AsrEvent, VisionDirective
+from vision_v3.core.types import Box, HeadPose, Person3D, StereoFrame, Vec3, WorldSnapshot
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks
-from vision_v3.semantic.service import SYSTEM_PROMPT_V3
+from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
 from vision_v3.semantic.vlm_client import OpenAICompatVlmClient, _try_parse_json
 
-REQUIRED_FIELDS = ("semantic_answer", "scene_summary", "emotion", "person_emotions")
+REQUIRED_FIELDS = ("scene_summary", "emotion", "person_emotions")  # semantic_answer depends on the scenario
 
 
 class _MemoryStatusEx(ctypes.Structure):
@@ -152,7 +153,7 @@ def _percentile(values: list[float], p: float) -> float | None:
     return round(s[idx], 2)
 
 
-def _load_or_build_test_scene(image_path: Path) -> tuple[np.ndarray, list[Mark]]:
+def _load_or_build_test_scene(image_path: Path) -> tuple[np.ndarray, list[Mark], WorldSnapshot]:
     if image_path.exists():
         with Image.open(image_path) as img:
             rgb = img.convert("RGB")
@@ -205,38 +206,44 @@ def _load_or_build_test_scene(image_path: Path) -> tuple[np.ndarray, list[Mark]]
     )
     marks = choose_marks([p1, p2], w, h, limit=6, only_identified=False)
     marked_bgr = draw_marks(bgr, marks)
-    return marked_bgr, marks
+    return marked_bgr, marks, WorldSnapshot("bench", StereoFrame("bench", 1, 0, 0, bgr), people=[p1, p2])
 
 
-SCENARIO_PROMPTS = [
-    (
-        "asr_cup",
-        "画面人物编号：P1(画面左边,0.90米,正看机器人，正在挥手打招呼，手持:cup)；P2(画面右边,1.45米,正看机器人)\n"
-        "当前锁定的说话人：P1（由声源定位与唇动联合确认）\n"
-        "用户刚才说：你看看我手里拿的这个杯子是什么颜色的，好看吗？\n"
-        "请输出单行紧凑 JSON。",
-    ),
-    (
-        "wave_greet",
-        "画面人物编号：P1(画面左边,0.90米,正看机器人，正在挥手打招呼)；P2(画面右边,1.45米,正看机器人)\n"
-        "刚刚发生的3D变化事件：person_wave_greeting(P1)\n"
-        "请输出单行紧凑 JSON。",
-    ),
-    (
-        "expr_shift",
-        "画面人物编号：P1(画面左边,0.90米,正看机器人，面部线索:smile_increase)；P2(画面右边,1.45米,正看机器人，面部线索:thoughtful)\n"
-        "大脑定向提问：请分析画面中每位人物当前的表情与状态。\n"
-        "刚刚发生的3D变化事件：facial_cue_shift(P1,P2)\n"
-        "请输出单行紧凑 JSON。",
-    ),
-    (
-        "multi_asr",
-        "画面人物编号：P1(画面左边,0.90米,正看机器人)；P2(画面右边,1.45米,正看机器人)\n"
-        "当前锁定的说话人：P2（由声源定位与唇动联合确认）\n"
-        "用户刚才说：我们两个人现在谁在挥手，谁看起来更专注？\n"
-        "请输出单行紧凑 JSON。",
-    ),
-]
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    user_prompt: str
+    answered: bool  # whether semantic_answer has to contain something, or has to stay empty
+
+
+def _build_scenarios(snapshot: WorldSnapshot, marks: list[Mark]) -> list[Scenario]:
+    """Every reason to look, in the words the service really sends."""
+    service = UnifiedSemanticService(SemanticVlmConfig(provider="fake"))
+
+    def scenario(name: str, answered: bool, *, said: str = "", asked: str = "", event: str = "") -> Scenario:
+        prompt = service._build_user_prompt(
+            snapshot,
+            marks,
+            asr=AsrEvent(robot_id="bench", utterance_id=name, text=said) if said else None,
+            directive=(
+                VisionDirective(robot_id="bench", request_id=name, action="ask_vision", question=asked)
+                if asked
+                else None
+            ),
+            active_speaker=snapshot.people[0] if said else None,
+            events=[event] if event else [],
+        )
+        return Scenario(name, prompt, answered)
+
+    return [
+        scenario("asr_cup", True, said="你看看我手里拿的这个杯子是什么颜色的，好看吗？"),
+        scenario("person_waving", True, event="person_waving:person_1"),
+        scenario("ask_vision", True, asked="请分析画面中每位人物当前的表情与状态。"),
+        scenario("asr_small_talk", False, said="今天上班好累啊"),
+        scenario("asr_two_people", True, said="我们两个人现在谁在挥手，谁看起来更专注？"),
+        scenario("person_entered", True, event="person_entered:person_2"),
+        scenario("refresh", False),
+    ]
 
 
 def _vary_frame_for_robot(base_bgr: np.ndarray, request_idx: int) -> np.ndarray:
@@ -258,6 +265,7 @@ class RequestOutcome:
     parsed_json: bool
     zero_think: bool
     all_fields_ok: bool
+    answer_ok: bool
     name_bind_ok: bool
     person_emotions_complete: bool
     bound_answer: str
@@ -270,18 +278,19 @@ async def _run_one(
     client: OpenAICompatVlmClient,
     base_bgr: np.ndarray,
     marks: list[Mark],
+    scenarios: list[Scenario],
     req_idx: int,
     *,
     unique_frames: bool,
     stream: bool,
 ) -> RequestOutcome:
-    scenario, user_prompt = SCENARIO_PROMPTS[req_idx % len(SCENARIO_PROMPTS)]
+    scenario = scenarios[req_idx % len(scenarios)]
     frame = _vary_frame_for_robot(base_bgr, req_idx) if unique_frames else base_bgr
     try:
         resp = await client.analyze(
             frame,
             system_prompt=SYSTEM_PROMPT_V3,
-            user_prompt=user_prompt,
+            user_prompt=scenario.user_prompt,
             stream=stream,
         )
         raw = resp.text
@@ -296,7 +305,8 @@ async def _run_one(
         strict_json = strict_obj is not None
         parsed = strict_obj or resp.structured or _try_parse_json(raw)
         parsed_json = parsed is not None
-        all_fields_ok = bool(parsed and all(k in parsed and parsed[k] for k in REQUIRED_FIELDS))
+        all_fields_ok = bool(parsed and "semantic_answer" in parsed and all(parsed.get(k) for k in REQUIRED_FIELDS))
+        answer_ok = parsed_json and bool(str(parsed.get("semantic_answer") or "").strip()) == scenario.answered
 
         # A direct answer ("浅蓝色的") rarely mentions anybody; the description is where people appear
         bound_answer, named_in_answer = bind_names(str((parsed or {}).get("semantic_answer") or ""), marks)
@@ -311,7 +321,7 @@ async def _run_one(
             pe_ok = has_p1 and has_p2
 
         return RequestOutcome(
-            scenario=scenario,
+            scenario=scenario.name,
             ok=True,
             latency_ms=resp.latency_ms,
             ttft_ms=resp.ttft_ms,
@@ -319,6 +329,7 @@ async def _run_one(
             parsed_json=parsed_json,
             zero_think=zero_think,
             all_fields_ok=all_fields_ok,
+            answer_ok=answer_ok,
             name_bind_ok=name_bind_ok,
             person_emotions_complete=pe_ok,
             bound_answer=bound_answer,
@@ -327,7 +338,7 @@ async def _run_one(
         )
     except Exception as exc:
         return RequestOutcome(
-            scenario=scenario,
+            scenario=scenario.name,
             ok=False,
             latency_ms=0.0,
             ttft_ms=None,
@@ -335,6 +346,7 @@ async def _run_one(
             parsed_json=False,
             zero_think=False,
             all_fields_ok=False,
+            answer_ok=False,
             name_bind_ok=False,
             person_emotions_complete=False,
             bound_answer="",
@@ -365,7 +377,8 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         fallback_model=None,
     )
     client = OpenAICompatVlmClient(cfg)
-    base_bgr, marks = _load_or_build_test_scene(Path(args.image))
+    base_bgr, marks, snapshot = _load_or_build_test_scene(Path(args.image))
+    scenarios = _build_scenarios(snapshot, marks)
 
     # Save the exact marked 768px image used for inspection
     marked_preview = Path(args.output).parent / "marked_input_768px.jpg"
@@ -383,6 +396,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 client,
                 base_bgr,
                 marks,
+                scenarios,
                 w_i,
                 unique_frames=args.unique_frames,
                 stream=args.stream,
@@ -390,7 +404,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         levels_report: list[dict[str, Any]] = []
         samples_preview: list[dict[str, Any]] = []
-        global_req_id = 100
+        global_req_id = 0
 
         for conc in args.concurrencies:
             total_reqs = args.requests_per_level if args.requests_per_level > 0 else max(conc * 2, 8)
@@ -414,6 +428,7 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         client,
                         base_bgr,
                         marks,
+                        scenarios,
                         rid,
                         unique_frames=args.unique_frames,
                         stream=args.stream,
@@ -455,6 +470,12 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "parsed_json_rate": round(sum(o.parsed_json for o in ok_items) / max(n, 1), 4),
                     "zero_think_rate": round(sum(o.zero_think for o in ok_items) / max(n, 1), 4),
                     "all_4_fields_rate": round(sum(o.all_fields_ok for o in ok_items) / max(n, 1), 4),
+                    "answer_as_expected_rate": round(sum(o.answer_ok for o in ok_items) / max(n, 1), 4),
+                    "answer_as_expected": {
+                        s.name: f"{sum(o.answer_ok for o in outcomes if o.scenario == s.name)}"
+                        f"/{sum(o.scenario == s.name for o in outcomes)}"
+                        for s in scenarios
+                    },
                     "local_name_bind_rate": round(sum(o.name_bind_ok for o in ok_items) / max(n, 1), 4),
                     "person_emotions_complete_rate": round(
                         sum(o.person_emotions_complete for o in ok_items) / max(n, 1), 4
@@ -470,7 +491,8 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             }
             levels_report.append(summary)
             if conc == args.concurrencies[0]:
-                for o in ok_items[:3]:
+                first_of_each = {o.scenario: o for o in reversed(ok_items)}
+                for o in (first_of_each[s.name] for s in scenarios if s.name in first_of_each):
                     samples_preview.append(
                         {
                             "scenario": o.scenario,
@@ -489,10 +511,11 @@ async def run_live_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 f"JSON={summary['quality']['strict_json_rate']*100:.1f}% "
                 f"Bind={summary['quality']['local_name_bind_rate']*100:.1f}% "
                 f"PE={summary['quality']['person_emotions_complete_rate']*100:.1f}% "
-                f"AllFields={summary['quality']['all_4_fields_rate']*100:.1f}% "
+                f"Answer={summary['quality']['answer_as_expected_rate']*100:.1f}% "
                 f"Summary={summary['quality']['avg_summary_chars']:.0f}chars",
                 flush=True,
             )
+            print(f"          Answer by scenario: {summary['quality']['answer_as_expected']}", flush=True)
 
         report = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
