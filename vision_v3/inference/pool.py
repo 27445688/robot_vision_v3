@@ -33,6 +33,7 @@ from vision_v3.inference.backends import (
     TensorRTStereoBackend,
 )
 from vision_v3.inference.batcher import BatchResult, DynamicMicroBatcher
+from vision_v3.perception.stereo import scaled_intrinsics
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +60,24 @@ class FastPassOutput:
         )
         stage2 = self.face_reid.infer_ms if self.face_reid is not None else 0.0
         return round(stage1 + stage2, 3)
+
+
+def build_stereo_input(frame: StereoFrame, profile: StereoCameraProfile) -> StereoDepthInput:
+    """Build a stereo request whose ``fx`` matches the resolution of the eyes actually received.
+
+    ``profile.fx`` is calibrated at ``profile.eye_width``; using it unscaled on eyes of another
+    width scales every metric depth by the same ratio (e.g. 2x too far for 640 px eyes on a
+    1280 px profile).
+    """
+    if frame.right_bgr is None:
+        raise ValueError("stereo depth requires a right-eye image")
+    fx, _fy, _cx, _cy = scaled_intrinsics(profile, frame_width=frame.width, frame_height=frame.height)
+    return StereoDepthInput(
+        left_bgr=frame.left_bgr,
+        right_bgr=frame.right_bgr,
+        fx=fx,
+        baseline_m=profile.baseline_m,
+    )
 
 
 class SharedGpuInferencePool:
@@ -123,14 +142,7 @@ class SharedGpuInferencePool:
             and frame.right_bgr is not None
         ):
             stereo_task = asyncio.create_task(
-                self.stereo_batcher.submit(
-                    StereoDepthInput(
-                        left_bgr=frame.left_bgr,
-                        right_bgr=frame.right_bgr,
-                        fx=stereo_profile.fx,
-                        baseline_m=stereo_profile.baseline_m,
-                    )
-                )
+                self.stereo_batcher.submit(build_stereo_input(frame, stereo_profile))
             )
 
         det_res = await det_task

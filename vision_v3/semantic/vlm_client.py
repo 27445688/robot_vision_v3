@@ -311,9 +311,6 @@ class OpenAICompatVlmClient:
         with self._urlopen(req, url=url, timeout_s=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    async def aclose(self) -> None:
-        return None
-
     async def health_check(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         """Preflight check against OpenAI ``/v1/models`` to verify server & model readiness."""
         t0 = time.perf_counter()

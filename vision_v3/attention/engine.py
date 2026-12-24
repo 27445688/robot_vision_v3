@@ -1,10 +1,11 @@
-"""Multi-person 5-state social attention engine (3D Vision + Embedded DOA + Lip + ASR).
+"""Multi-person 6-state social attention engine (3D Vision + Embedded DOA + Lip + ASR).
 
 Eliminates both naive "largest 2D face wins" and jerky frame-by-frame argmax switching:
   1. Aligns visual 3D azimuth with embedded DOA (supports mic_mount='base' or 'head').
   2. Breaks close-seated multi-person DOA ambiguity using RTMW 68-pt lip motion + facing + 3D distance.
-  3. Runs a 5-state social FSM with hysteresis margins & polite post-speech dwell times:
-       LOCKED_DIRECTIVE -> LOCKED_SPEAKER -> GLANCE_NEWCOMER -> AMBIENT_ENGAGED -> IDLE
+  3. Runs a 6-state social FSM with hysteresis margins & polite post-speech dwell times, by priority:
+       LOCKED_DIRECTIVE -> LOCKED_SPEAKER (speaking) -> WAVE_GREET -> LOCKED_SPEAKER (dwell)
+       -> GLANCE_NEWCOMER -> AMBIENT_ENGAGED / IDLE
 """
 
 from __future__ import annotations
@@ -349,7 +350,7 @@ class MultiPersonAttentionEngine:
             frame_height=snapshot.frame.height,
         )
 
-        # --- 5-State Social Attention Arbitration ---
+        # --- 6-State Social Attention Arbitration ---
         chosen: Person3D | None = None
         mode: str = "idle"
         state: str = "idle"
@@ -437,7 +438,7 @@ class MultiPersonAttentionEngine:
                 state = "tracking"
                 reason = "speaker_post_speech_dwell"
 
-        # State 3: GLANCE_NEWCOMER (brief polite glance at newcomer/waver, returns cleanly)
+        # State 5: GLANCE_NEWCOMER (brief polite glance at newcomer/waver, returns cleanly)
         if mode == "idle":
             if self._glance_target_id is not None and now_ms <= self._glance_until_ms:
                 glanced = next((p for p in valid_people if p.person_id == self._glance_target_id), None)
@@ -464,7 +465,7 @@ class MultiPersonAttentionEngine:
                     state = "tracking"
                     reason = "newcomer_entered_glance"
 
-        # State 4: AMBIENT_ENGAGED (hysteresis margin + dwell time prevents jerky switching)
+        # State 6: AMBIENT_ENGAGED (hysteresis margin + dwell time prevents jerky switching)
         if mode == "idle" and valid_people:
             # If returning from a finished glance, prefer previous target if still present
             if self._glance_target_id is not None and now_ms > self._glance_until_ms:

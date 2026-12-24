@@ -66,7 +66,7 @@ class FaceReIDRawOutput:
 class StereoDepthInput:
     left_bgr: np.ndarray
     right_bgr: np.ndarray
-    fx: float
+    fx: float  # focal length in pixels at the resolution of left_bgr / right_bgr
     baseline_m: float
 
 

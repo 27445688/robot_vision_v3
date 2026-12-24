@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import numpy as np
@@ -23,8 +23,8 @@ from vision_v3.core.clock import ClockRecorder, PipelineSpan
 from vision_v3.core.frame_ring import FrameRing
 from vision_v3.core.types import Detection3D, FaceObservation, Person3D, StereoFrame, WorldSnapshot
 from vision_v3.gallery.manager import MultiTenantGalleryManager
-from vision_v3.inference.backends import DetPoseRawOutput, StereoDepthInput
-from vision_v3.inference.pool import SharedGpuInferencePool
+from vision_v3.inference.backends import DetPoseRawOutput
+from vision_v3.inference.pool import SharedGpuInferencePool, build_stereo_input
 from vision_v3.perception.fusion import PersonFaceReIDFusion
 from vision_v3.perception.monocular import MonoDistanceSmoother, estimate_person_distance_mono
 from vision_v3.perception.stereo import (
@@ -249,8 +249,8 @@ class RobotSession:
                 return True  # brand-new person entered -> wake FaceReID immediately
             used_prev.add(best_idx)
             matched_prev = prev_tracked[best_idx]
-            if matched_prev.identity_state == "pending":
-                return True  # actively accumulating multi-frame face votes -> never delay
+            if matched_prev.identity_state == "pending" or self.fusion.has_face_conflict(matched_prev.person_id):
+                return True  # actively accumulating face votes or verifying a contradicting clear face
             if not (matched_prev.identity_state == "identified" and matched_prev.name):
                 all_identified = False
 
@@ -290,20 +290,12 @@ class RobotSession:
         if stereo_due and not run_stereo_sync and frame.right_bgr is not None and self.gpu_pool.stereo_batcher is not None:
             stereo_batcher = self.gpu_pool.stereo_batcher
             if self._stereo_inflight is None or self._stereo_inflight.done():
-                left_ref = frame.left_bgr
-                right_ref = frame.right_bgr
+                stereo_req = build_stereo_input(frame, self.profile.stereo)
                 stereo_ts = frame.device_ts_ms
 
                 async def _bg_stereo() -> None:
                     try:
-                        res = await stereo_batcher.submit(
-                            StereoDepthInput(
-                                left_bgr=left_ref,
-                                right_bgr=right_ref,
-                                fx=self.profile.stereo.fx,
-                                baseline_m=self.profile.stereo.baseline_m,
-                            )
-                        )
+                        res = await stereo_batcher.submit(stereo_req)
                         self._last_depth_map = res.value.depth_map_m
                         self._last_stereo_ms = stereo_ts
                     except asyncio.CancelledError:
@@ -508,59 +500,68 @@ class RobotSession:
         # 3. Event-driven slow semantic VLM (only runs on scene_change / heartbeat)
         feedback: VisionFeedback | None = None
         feedback_snapshot: WorldSnapshot = snapshot
-        trig = self.trigger_policy.evaluate_frame(snapshot, attention.events, thresholds=cal.semantic_trigger)
+        async_semantic = self.semantic_service.config.async_frame_semantic
+        trig = self.trigger_policy.evaluate_frame(
+            snapshot,
+            attention.events,
+            thresholds=cal.semantic_trigger,
+            busy=async_semantic and self._semantic_inflight is not None and not self._semantic_inflight.done(),
+        )
         if trig.should_run and trig.trigger is not None:
-            if self.semantic_service.config.async_frame_semantic:
+            trig_kind = trig.trigger
+            # Lead with the events that caused this call: they may have been raised a few frames ago
+            sem_attention = replace(
+                attention, events=[*trig.events, *(e for e in attention.events if e not in trig.events)]
+            )
+            if async_semantic:
                 span.record("semantic_ms", 0.0)
-                if self._semantic_inflight is None or self._semantic_inflight.done():
-                    trig_kind = trig.trigger
 
-                    async def _bg_semantic() -> None:
-                        bg_span = PipelineSpan(
-                            robot_id=self.robot_id,
-                            frame_id=snapshot.frame.frame_id,
-                            trigger=trig_kind,
-                        )
-                        try:
-                            with bg_span.measure("semantic_ms"):
-                                fb = await self.semantic_service.analyze(
-                                    snapshot,
-                                    attention,
-                                    trigger=trig_kind,
-                                    calibration=cal,
-                                )
-                            self._last_feedback = fb
-                            self.clock_recorder.commit(bg_span)
-                            delivered = False
-                            handler = self._on_async_feedback
-                            if handler is not None:
-                                try:
-                                    maybe_coro = handler(snapshot, fb)
-                                    res = await maybe_coro if asyncio.iscoroutine(maybe_coro) else maybe_coro
-                                    delivered = True if res is None else bool(res)
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception:
-                                    delivered = False
-                            if not delivered:
-                                self._pending_async_feedback = (snapshot, fb)
-                            await self._broadcast_feedback(snapshot, fb, "async_frame")
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            return
+                async def _bg_semantic() -> None:
+                    bg_span = PipelineSpan(
+                        robot_id=self.robot_id,
+                        frame_id=snapshot.frame.frame_id,
+                        trigger=trig_kind,
+                    )
+                    try:
+                        with bg_span.measure("semantic_ms"):
+                            fb = await self.semantic_service.analyze(
+                                snapshot,
+                                sem_attention,
+                                trigger=trig_kind,
+                                calibration=cal,
+                            )
+                        self._last_feedback = fb
+                        self.clock_recorder.commit(bg_span)
+                        delivered = False
+                        handler = self._on_async_feedback
+                        if handler is not None:
+                            try:
+                                maybe_coro = handler(snapshot, fb)
+                                res = await maybe_coro if asyncio.iscoroutine(maybe_coro) else maybe_coro
+                                delivered = True if res is None else bool(res)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                delivered = False
+                        if not delivered:
+                            self._pending_async_feedback = (snapshot, fb)
+                        await self._broadcast_feedback(snapshot, fb, "async_frame")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        return
 
-                    self._semantic_inflight = asyncio.create_task(_bg_semantic())
+                self._semantic_inflight = asyncio.create_task(_bg_semantic())
             else:
                 with span.measure("semantic_ms"):
                     feedback = await self.semantic_service.analyze(
                         snapshot,
-                        attention,
-                        trigger=trig.trigger,
+                        sem_attention,
+                        trigger=trig_kind,
                         calibration=cal,
                     )
                     self._last_feedback = feedback
-                await self._broadcast_feedback(snapshot, feedback, trig.trigger)
+                await self._broadcast_feedback(snapshot, feedback, trig_kind)
         else:
             span.record("semantic_ms", 0.0)
 
@@ -643,8 +644,11 @@ class RobotSession:
                 calibration=cal,
                 asr=asr,
             )
-            self._last_feedback = feedback
         self.clock_recorder.commit(span)
+        if not asr.is_final and self.trigger_policy.is_finalized(asr.utterance_id):
+            # The full sentence arrived meanwhile and gets its own answer; drop this half-sentence one
+            return None
+        self._last_feedback = feedback
         await self._broadcast_feedback(snapshot, feedback, "asr")
         return feedback
 

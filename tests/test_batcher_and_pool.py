@@ -230,3 +230,47 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
         asyncio.run(_run())
     finally:
         asyncio.run(mgr.aclose())
+
+
+def test_stereo_fx_follows_the_received_eye_resolution(tmp_path) -> None:
+    from vision_v3.config import (
+        GalleryConfig,
+        SemanticVlmConfig,
+        ServerConfig,
+        ServiceConfig,
+        StereoDepthPoolConfig,
+    )
+    from vision_v3.session.manager import SessionManager
+
+    seen_fx: list[float] = []
+
+    class SpyStereoBackend(FakeStereoDepthBackend):
+        def infer_batch(self, items, bucket_size):
+            seen_fx.extend(item.fx for item in items)
+            return super().infer_batch(items, bucket_size)
+
+    srv = ServerConfig(
+        service=ServiceConfig(clock_log_path=None),
+        gpu_pool=GpuPoolConfig(stereo_depth=StereoDepthPoolConfig(target_hz=4.0, async_stereo=True)),
+        semantic_vlm=SemanticVlmConfig(provider="fake"),
+        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+    )
+    pool = SharedGpuInferencePool(srv.gpu_pool, stereo_backend=SpyStereoBackend())
+    mgr = SessionManager(srv, gpu_pool=pool)
+    try:
+        profile = mgr.robot_registry.profile_for("r_fx").stereo
+        assert (profile.eye_width, profile.fx) == (1280, 960.0)
+
+        async def _run():
+            sess = mgr.get_or_create("r_fx")
+            for frame_id, ts, (w, h) in ((1, 1000, (640, 480)), (2, 1500, (640, 480)), (3, 2000, (1280, 720))):
+                eye = np.zeros((h, w, 3), dtype=np.uint8)
+                await sess.process_frame(StereoFrame("r_fx", frame_id, ts, ts + 5, eye, eye))
+                if sess._stereo_inflight is not None:
+                    await sess._stereo_inflight
+
+        asyncio.run(_run())
+        # Frame 1 goes through the synchronous path, frames 2 and 3 through the background refresh
+        assert seen_fx == [480.0, 480.0, 960.0]
+    finally:
+        mgr.close()

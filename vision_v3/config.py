@@ -171,6 +171,8 @@ class WholeBodyThresholds(StrictModel):
 
 class IdentityThresholds(StrictModel):
     face_similarity_threshold: float = Field(default=0.42, ge=0.0, le=1.0)
+    # Below this, a clear face is evidence of a different person; in between it is inconclusive
+    face_reject_similarity: float = Field(default=0.25, ge=0.0, le=1.0)
     face_min_margin: float = Field(default=0.05, ge=0.0, le=1.0)
     face_vote_window: int = Field(default=7, ge=1, le=30)
     face_min_votes: int = Field(default=4, ge=1, le=30)
@@ -211,6 +213,8 @@ class AttentionThresholds(StrictModel):
 
 class SemanticTriggerThresholds(StrictModel):
     min_event_interval_ms: int = Field(default=1200, ge=0)
+    # An event that already woke the VLM counts as new again only after this long without being seen
+    event_rearm_ms: int = Field(default=3000, ge=0)
     hand_raised_vlm_cooldown_ms: int = Field(default=8000, ge=0)
     heartbeat_interval_ms: int = Field(default=6000, ge=500)
     asr_min_chars: int = Field(default=2, ge=1)

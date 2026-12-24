@@ -1,74 +1,141 @@
-# Robot Vision V3 — 桌面固定式双目社交陪伴机器人云端视觉架构
+# Robot Vision V3 — 桌面陪伴机器人的云端视觉服务
 
-从 0 构建的新一代机器人纯视觉服务端（部署于云端 RTX 4090 级 GPU 集群），专为 **桌面固定式社交陪伴机器人（0.3m–3.5m 近场交互）+ 全局快门双目相机 + 多机器人高并发 + 三端解耦（嵌入式 / 大脑 / 视觉）** 设计。
+机器人把摄像头画面、脖子舵机角度和麦克风声源方向传上来，本服务在 GPU 上完成人物检测、姿态、人脸识别和多人注意力判断，然后输出两路结果：
 
-## 为什么推翻 v2 重构 V3？
+- **给机器人**：`gaze_target`，每处理一帧发一条，说明该看谁、头转到什么角度。
+- **给对话大脑**：`vision_feedback`，在用户说话、有人进入、挥手或拿起东西时，由视觉大模型生成一句描述和情绪判断。
 
-| 维度 | v2 (`standalone_vision`) | V3 (`robot_vision_v3`) |
+面向固定在桌面上的社交陪伴机器人，交互距离 0.25–3.5 m。不做移动导航，也不做机械臂抓取。
+
+## 当前部署形态
+
+| 项 | 默认 | 可选 |
 | :--- | :--- | :--- |
-| **部署与并发** | 一台机器人独占一个进程、各占一份显存 | **无状态共享 GPU 动态微批池** + **轻量有状态多机器人 Session**，单卡 4090 支持多机并发 |
-| **模型数量与收敛** | 7 个碎片模型横跨 5 套框架，CPU/GPU 割裂 | 收敛为 **3 个全 GPU 快核 + 1 个统一语义 VLM**（零 MediaPipe / 零 EmotiEff / 零 1+N 裁图） |
-| **空间维度** | 纯 2D 像素框（靠面积猜距离、无活体、易 2D 误触） | **全局快门 Side-by-Side 双目 3D**：厘米级距离 $Z$、本体坐标系角度、3D 平面防伪活体、3D 手物真实接触 |
-| **多人注意力** | 默认看最大 2D 脸，无视谁在说话 | **DOA 声源 + 舵机角 + 68 点视觉唇动 + 正脸朝向 + 3D 距离 + ASR** 联合仲裁的 **5 态防抖社交状态机** |
-| **视觉语义分析** | 每秒无脑调 MiniCPM-V 1+N 次裁图轮询 | **ASR 驱动 + 3D 显著事件触发**，单图 Set-of-Mark + 有界 `Decider`，一次请求由统一 `Qwen3-VL (FP8)` 输出 |
-| **三端协同与迁移** | 协议分散，三端互相牵制 | 极简 **“2 进 2 出” Pydantic 契约** + 内置 **v2 兼容适配器（`visualllm v2` / `vision.people`）**，视觉侧可独立先上线 |
+| 相机 | 单目 RGB，1280×720 | 全局快门双目并排（SxS） |
+| 服务配置 | `config/server.5090_mono_rgb.json` | `config/server.5090_full_gpu.json` |
+| 快层（每帧运行） | 5 个 TensorRT FP16 引擎：RF-DETR Small、RTMW-L 133 点、SCRFD-10G、ArcFace R50、OSNet-AIN | 另加 Fast-FoundationStereo |
+| 慢层（语音或事件触发） | llama.cpp 上的 Qwen4-35B-A3B，端口 8888 | 其他 OpenAI 兼容的视觉模型 |
+| 硬件 | 单张 RTX 5090，Windows Server 2022 | — |
 
-## 架构总览
+单目和双目的能力差别很大：
+
+| 能力 | 单目 RGB（默认） | 双目 SxS |
+| :--- | :--- | :--- |
+| 距离 | 由眼距、脸高、肩宽反推，按成人体型标定；儿童会被估远（按 6–7 岁体型估算约两成） | 由视差计算的米制深度 |
+| 防照片 / 屏幕翻拍 | **没有**。`liveness_ok` 始终为 `true`，不代表检测通过 | 按人脸区域的深度起伏判断 |
+| 手里拿着什么 | 手部关键点与物体框在画面上的距离 | 手腕与物体的三维距离 |
+
+## 与 v2 的主要差别
+
+| 维度 | v2（`standalone_vision`） | V3 |
+| :--- | :--- | :--- |
+| 部署 | 一台机器人独占一个进程和一份显存 | 模型只加载一份，多台机器人共享 GPU 并自动合批；每台机器人只有一个轻量会话 |
+| 模型 | 7 个模型、5 套框架，CPU / GPU 混用 | 快层全部在 GPU 上，慢层统一为 1 个视觉大模型 |
+| 看向谁 | 画面里最大的脸 | 声源方向、唇动、朝向、距离和声纹姓名共同打分，由 6 态状态机防抖 |
+| 画面理解 | 每秒轮询一次，每次裁图 1+N 张 | 语音或事件触发，整张图一次请求 |
+| 对接 | 协议分散 | “2 进 2 出”契约，并内置 v2 报文兼容（`compat/v2_adapter.py`） |
+
+## 架构
 
 ```mermaid
 flowchart TB
-    subgraph Edge["嵌入式端（多台桌面机器人）"]
-        CAM["全局快门双目 SxS 并排流 + 舵机角 + DOA 声源"]
+    subgraph Edge["机器人端（多台）"]
+        CAM["单目 RGB 或双目 SxS + 舵机角 + 声源方向"]
     end
-    subgraph Brain["大脑后端（AnnieHarbor）"]
-        ASR["ASR 文本流 / 声纹 / 定向指令"]
+    subgraph Brain["对话大脑（AnnieHarbor）"]
+        ASR["ASR 文本 / 声纹姓名 / 指令"]
     end
-    subgraph Cloud["Robot Vision V3 云端（RTX 4090 并发架构）"]
-        GW["gateway/http_api.py<br/>FastAPI 网关 + 2 进 2 出契约"]
-        MGR["session/manager.py<br/>有状态多机器人轻量 Session + FrameRing + 6段时钟"]
-        subgraph FastPool["inference/pool.py（独立 Worker 线程 + TRT 静态分桶）"]
-            B1["Branch 1: RF-DETR/YOLO26 + RTMW 133点"]
-            B2["Branch 2: Fast-FoundationStereo（与 Branch 1 并行）"]
-            B3["Branch 3: InsightFace (SCRFD+ArcFace) + OSNet ReID"]
+    subgraph Cloud["Robot Vision V3"]
+        GW["gateway/<br/>WebSocket + HTTP"]
+        MGR["session/<br/>每台机器人一个会话"]
+        subgraph FastPool["inference/pool.py：每个分支一个工作线程，跨机器人合批"]
+            B1["DetPose：RF-DETR + RTMW-L"]
+            B2["StereoDepth：Fast-FoundationStereo（仅双目）"]
+            B3["FaceReID：SCRFD + ArcFace + OSNet"]
         end
-        ATT["attention/engine.py<br/>5 态多人社交注意力（DOA+唇动+3D+ASR）"]
-        SEM["semantic/service.py<br/>有界 Decider + Set-of-Mark + 统一 Qwen3-VL (FP8)"]
-        GAL["gallery/manager.py<br/>多租户增量人脸库（权重签名失效 + 墓碑 + WAL）"]
-        COMPAT["compat/v2_adapter.py<br/>visualllm v2 / vision.people 过渡兼容"]
+        FUS["perception/<br/>身份融合、距离、唇动 / 挥手 / 表情"]
+        ATT["attention/<br/>6 态多人注意力"]
+        SEM["semantic/<br/>触发策略 + 编号框 + Qwen4"]
+        GAL["gallery/<br/>人脸库"]
     end
 
     CAM --> GW
     ASR --> GW
     GW --> MGR
     MGR <--> FastPool
-    MGR --> ATT
-    MGR <--> GAL
-    MGR --> SEM
-    MGR --> COMPAT
-    ATT -- "OUT 1: vision.gaze_target (yaw/pitch/z)" --> Edge
-    SEM -- "OUT 2: vision.feedback (含 utterance_id)" --> Brain
+    MGR --> FUS
+    FUS <--> GAL
+    FUS --> ATT
+    ATT --> SEM
+    ATT -- "gaze_target" --> Edge
+    SEM -- "vision_feedback" --> Brain
 ```
 
-## 快速验证（零 GPU、100% 离线可运行）
+| 目录 | 内容 |
+| :--- | :--- |
+| `vision_v3/` | 服务端 |
+| `edge_sender/` | 机器人端推流客户端（WebSocket、USB 相机） |
+| `brain_sdk/` | 大脑端 Python SDK |
+| `config/` | 服务配置、热更新标定、机器人登记表 |
+| `scripts/` | 5090 启动、看门狗、开机自启、TensorRT 引擎构建 |
+| `benchmarks/` | 压测、真实视频回放及历史结果 |
+
+## 快速开始（不需要 GPU）
+
+需要 Python 3.11 及以上。以下命令使用假的 GPU 和大模型后端，不会访问外部服务：
 
 ```bash
-cd /Users/zhangyouzhi/Documents/zhijingweilai/jiqiren_room/robot_vision_v3
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,vision,serve]"
 
-# 1. 运行全量离线单元测试与端到端回归
-python3 -m pytest -q
-
-# 2. 校验三份配置文件（严格模式，写错字段即报错）
-python3 -m vision_v3 check-config
-
-# 3. 导出三端 JSON Schema（供嵌入式与大脑后端做 CI 契约对齐）
-python3 -m vision_v3 export-schema
-
-# 4. 运行 16 台机器人并发 + 6 段单调时钟压测基准
-python3 -m vision_v3 bench --robots 16 --frames 12
+python3 -m pytest -q                                 # 离线测试
+python3 -m vision_v3 check-config                    # 校验默认的服务、标定、机器人三份配置
+python3 -m vision_v3 export-schema                   # 导出三端 JSON Schema，供联调方做契约校验
+python3 -m vision_v3 bench --robots 16 --frames 12   # 离线并发演练，延迟是模拟值，不代表 GPU 性能
 ```
 
-## 文档导航
+> `python3 -m vision_v3 serve` 默认读取 `config/server.json`。这份配置的本地视觉模型不可用时，会把**画面发送到阿里云 DashScope**，即使没有配置密钥也会发出请求。不希望画面离开本机时，请把其中的 `fallback_base_url` 和 `fallback_model` 设为 `null`。四份 `server.5090_*.json` 都已关闭这项兜底。
 
-- [架构设计详解与 4090 显存/并发账本](docs/ARCHITECTURE_V3.md)
-- [三端 2 进 2 出通信协议与 v2 渐进迁移指南](docs/PROTOCOL_V3.md)
-- [多项目优点融合与 v2 资产复用清单](docs/ASSET_REUSE_MATRIX.md)
+## 配置文件
+
+| 服务配置 | 用途 |
+| :--- | :--- |
+| `server.5090_mono_rgb.json` | 生产默认：单目，5 个引擎 |
+| `server.5090_full_gpu.json` | 生产可选：双目，6 个引擎 |
+| `server.5090_qwen4.json`、`server.5090_qwen35_9b.json` | 只联调大模型，快层是假后端 |
+| `server.json` | 本地开发：快层是假后端，大模型指向本机 SGLang，带云端兜底 |
+
+另有 `calibration.json`（可热更新的业务阈值）和 `robots.example.json`（机器人登记表：租户、麦克风位置、相机标定）。
+
+## 在 RTX 5090 上运行
+
+先用 `scripts/build_trt_engines.py` 生成 `models/*.engine`，然后：
+
+```bat
+set VISION_V3_API_TOKEN=换成你自己的长随机串
+scripts\start_vision_v3_5090.bat --with-qwen4
+```
+
+- 切换到双目：启动前执行 `set SERVER_CONFIG=config\server.5090_full_gpu.json`，并在机器人登记表里填写真实标定。
+- 常驻运行：`scripts\run_watchdog_5090.bat` 负责崩溃重启，`scripts\install_autostart_5090.bat` 注册开机自启。令牌等本地设置写在 `runtime_state\env.5090.bat`，该目录不进 git。
+- 用真实视频验证：`python -m vision_v3 replay --video 你的视频.mp4`，输出指标报告和标注视频。
+
+### 相机标定
+
+默认内参是 1280×720、`fx=fy=960`，只是典型值。请在机器人登记表（格式见 `config/robots.example.json`）里填写实测的 `fx / fy / cx / cy`，以及标定时单目的宽高 `eye_width / eye_height`，双目还要填 `baseline_m`。实际画面分辨率不同时，内参会按长边比例自动缩放。前提是相机在两种分辨率下视角相同；如果低分辨率模式是裁切出来的，需要单独标定。
+
+## 对外开放前必须处理
+
+- **鉴权默认关闭。** 没有设置 `VISION_V3_API_TOKEN` 时，所有接口都不校验身份，而服务监听 `0.0.0.0:8780`。
+- **令牌全局共用。** 持有令牌就能访问任意机器人和任意租户的人脸库，也能修改全局阈值。请只发给可信的后端，不要放进机器人固件。
+- **Qwen4 端口默认无鉴权。** `start_qwen4_5090.bat` 监听 `0.0.0.0:8888`。只供本机使用时先 `set HOST=127.0.0.1`；需要共享时设置 `API_KEY`，并把同一个值写入网关的 `VLM_API_KEY`。
+- **人脸库明文存储。** 注册照片和特征保存在 `data/galleries/`，没有加密，也没有保留期限和授权记录。人脸属于敏感个人信息，上线前需要自行补上这些措施。
+
+其余限制见[架构文档的“已知限制”](docs/ARCHITECTURE_V3.md#8-已知限制)。
+
+## 文档
+
+- [架构设计](docs/ARCHITECTURE_V3.md)：模型与部署、并发机制、身份判定、注意力、触发策略、已知限制
+- [通信协议](docs/PROTOCOL_V3.md)：WebSocket / HTTP 接口、报文格式、v2 迁移
+- [v2 资产复用清单](docs/ASSET_REUSE_MATRIX.md)
+- [RTX 5090 压测报告](docs/RTX_5090_32G_QWEN4_BENCHMARK_REPORT.md)：历史实测记录，请先读开头的“阅读说明”

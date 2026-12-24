@@ -284,6 +284,7 @@ def test_video_replay_backtest_end_to_end_landscape_and_portrait(tmp_path: Path)
     # Create a temporary offline mono config (fake DetPose/FaceReID/VLM + disabled stereo)
     base_srv = json.loads((root / "config" / "server.json").read_text(encoding="utf-8"))
     base_srv["gpu_pool"]["stereo_depth"]["backend"] = "disabled"
+    base_srv["semantic_vlm"]["provider"] = "fake"  # server.json would fall back to a public cloud VLM
     offline_mono_cfg = tmp_path / "server.offline_mono.json"
     offline_mono_cfg.write_text(json.dumps(base_srv, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -539,6 +540,7 @@ def test_p0_p2_replay_exact_sample_fps_vlm_md_priority_and_async_flush(tmp_path:
 
     base_srv = json.loads((root / "config" / "server.json").read_text(encoding="utf-8"))
     base_srv["gpu_pool"]["stereo_depth"]["backend"] = "disabled"
+    base_srv["semantic_vlm"]["provider"] = "fake"
     base_srv["semantic_vlm"]["async_frame_semantic"] = True
     cfg_path = tmp_path / "server.async_mono.json"
     cfg_path.write_text(json.dumps(base_srv, ensure_ascii=False, indent=2), encoding="utf-8")
