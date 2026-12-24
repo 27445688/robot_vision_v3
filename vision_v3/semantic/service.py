@@ -84,7 +84,7 @@ SYSTEM_PROMPT_V3 = (
 
 # What belongs into semantic_answer depends on why V3 looks. The code knows that, so every look gets
 # the one instruction that applies. Given all of them as conditions, the model mixed the cases up.
-_ANSWER_THE_USER = "semantic_answer 的要求：直接回答用户刚才说的话；那句话与画面无关时填空字符串。"
+_ANSWER_THE_USER = "semantic_answer 的要求：只有需要看画面才能回答时，才用画面事实回答用户刚才说的话；闲聊、问候、倾诉情绪或与画面无关时填空字符串，不要陪聊。"
 _ANSWER_THE_BRAIN = "semantic_answer 的要求：直接回答大脑的提问，不能为空；看不到就说看不到。"
 _TELL_THE_CHANGE = "semantic_answer 的要求：没有人提问，用一句话说明刚发生的变化，不能为空。"
 _NOTHING_TO_SAY = "semantic_answer 的要求：没有人提问，也没有新变化，填空字符串。"
