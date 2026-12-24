@@ -542,6 +542,7 @@ class RobotSession:
                 with span.measure("semantic_ms"):
                     feedback = await self._looks.result(look)
                 if feedback is not None:
+                    self.trigger_policy.background_finished()
                     self._last_feedback, feedback_snapshot = feedback, view
                     await self._broadcast_feedback(view, feedback, trig.trigger)
         else:
@@ -619,6 +620,7 @@ class RobotSession:
         feedback = await self._looks.result(look)
         if feedback is None:
             return  # a question or something urgent took over
+        self.trigger_policy.background_finished()
         self._last_feedback = feedback
         delivered = False
         if self._on_async_feedback is not None:
@@ -662,7 +664,10 @@ class RobotSession:
         self._exchanges.append(exchange)
         newest = self.frame_ring.latest()
         frame_now_ms = newest.frame.device_ts_ms if newest is not None else 0
-        self.trigger_policy.question_asked(frame_now_ms)
+        self.trigger_policy.question_asked(
+            frame_now_ms,
+            interrupted_background=self._looks.busy and not self._looks.answering,
+        )
 
         async def look() -> VisionFeedback:
             nonlocal view

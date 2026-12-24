@@ -1,0 +1,231 @@
+{
+  "timestamp": "2026-12-24 16:36:24",
+  "base_url": "http://127.0.0.1:8888/v1",
+  "model": "Qwen4-35B-A3B",
+  "stream": true,
+  "unique_frames": true,
+  "response_format_json": true,
+  "max_tokens": 256,
+  "image_path": "benchmarks/assets/desktop_two_people.jpg",
+  "marked_preview_path": "benchmarks\\results\\marked_input_768px.jpg",
+  "health_check": {
+    "ok": true,
+    "base_url": "http://127.0.0.1:8888/v1",
+    "model": "Qwen4-35B-A3B",
+    "available_models": [
+      "Qwen4-35B-A3B"
+    ],
+    "model_matched": true,
+    "transport": "httpx",
+    "latency_ms": 72.85,
+    "error": null
+  },
+  "levels": [
+    {
+      "concurrency": 1,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "elapsed_s": 5.706,
+      "aggregate_qps": 1.4,
+      "ttft_ms": {
+        "p50": 188.46,
+        "p95": 199.49,
+        "p99": 199.49,
+        "avg": 191.18
+      },
+      "e2e_ms": {
+        "p50": 707.17,
+        "p95": 749.58,
+        "p99": 749.58,
+        "avg": 712.92
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 0.75,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 219.8,
+        "avg_summary_chars": 103.2
+      },
+      "resources": {
+        "samples": 32,
+        "vram_peak_mib": 25004.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 7603.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 74.3,
+        "gpu_util_max_pct": 90.0,
+        "power_max_w": 281.4,
+        "ram_used_peak_gib": 30.22,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 65.78
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 4,
+      "total_requests": 8,
+      "succeeded": 8,
+      "failed": 0,
+      "elapsed_s": 3.205,
+      "aggregate_qps": 2.5,
+      "ttft_ms": {
+        "p50": 403.16,
+        "p95": 633.65,
+        "p99": 633.65,
+        "avg": 476.02
+      },
+      "e2e_ms": {
+        "p50": 1511.73,
+        "p95": 2056.23,
+        "p99": 2056.23,
+        "avg": 1574.37
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 0.75,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 220.6,
+        "avg_summary_chars": 105.1
+      },
+      "resources": {
+        "samples": 18,
+        "vram_peak_mib": 25007.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 7600.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 57.2,
+        "gpu_util_max_pct": 84.0,
+        "power_max_w": 298.9,
+        "ram_used_peak_gib": 30.87,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 65.13
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 6,
+      "total_requests": 12,
+      "succeeded": 12,
+      "failed": 0,
+      "elapsed_s": 4.142,
+      "aggregate_qps": 2.9,
+      "ttft_ms": {
+        "p50": 551.24,
+        "p95": 870.33,
+        "p99": 870.33,
+        "avg": 629.29
+      },
+      "e2e_ms": {
+        "p50": 1991.57,
+        "p95": 2884.33,
+        "p99": 2884.33,
+        "avg": 2011.23
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 0.8333,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 222.6,
+        "avg_summary_chars": 105.3
+      },
+      "resources": {
+        "samples": 23,
+        "vram_peak_mib": 25007.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 7600.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 54.6,
+        "gpu_util_max_pct": 77.0,
+        "power_max_w": 339.1,
+        "ram_used_peak_gib": 31.78,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 64.22
+      },
+      "errors": []
+    },
+    {
+      "concurrency": 8,
+      "total_requests": 16,
+      "succeeded": 16,
+      "failed": 0,
+      "elapsed_s": 5.083,
+      "aggregate_qps": 3.15,
+      "ttft_ms": {
+        "p50": 675.39,
+        "p95": 1210.57,
+        "p99": 1210.57,
+        "avg": 837.66
+      },
+      "e2e_ms": {
+        "p50": 2465.8,
+        "p95": 3542.95,
+        "p99": 3542.95,
+        "avg": 2475.85
+      },
+      "quality": {
+        "strict_json_rate": 1.0,
+        "parsed_json_rate": 1.0,
+        "zero_think_rate": 1.0,
+        "all_4_fields_rate": 0.8125,
+        "local_name_bind_rate": 1.0,
+        "person_emotions_complete_rate": 1.0,
+        "single_line_json_rate": 1.0,
+        "avg_output_chars": 222.8,
+        "avg_summary_chars": 104.4
+      },
+      "resources": {
+        "samples": 28,
+        "vram_peak_mib": 25014.0,
+        "vram_total_mib": 32607.0,
+        "vram_free_min_mib": 7593.0,
+        "fast_layer_6gb_headroom_ok": true,
+        "gpu_util_avg_pct": 57.7,
+        "gpu_util_max_pct": 82.0,
+        "power_max_w": 323.8,
+        "ram_used_peak_gib": 32.74,
+        "ram_total_gib": 96.0,
+        "ram_avail_min_gib": 63.26
+      },
+      "errors": []
+    }
+  ],
+  "sample_outputs": [
+    {
+      "scenario": "asr_cup",
+      "ttft_ms": 198.961,
+      "latency_ms": 715.919,
+      "bound_answer": "杯子是蓝灰色的，很好看",
+      "bound_summary": "左边穿灰色卫衣的人（张三）坐在桌前，右手举起挥手打招呼，左手握着一个蓝灰色杯子，面前有笔记本电脑。右边穿米色针织开衫的人（李四）安静坐着，面前摊开一本笔记本，桌上还有手机、笔筒和小盆栽，背景是书架和窗户。",
+      "raw_json": "{\"semantic_answer\":\"杯子是蓝灰色的，很好看\",\"scene_summary\":\"左边穿灰色卫衣的人【1】坐在桌前，右手举起挥手打招呼，左手握着一个蓝灰色杯子，面前有笔记本电脑。右边穿米色针织开衫的人【2】安静坐着，面前摊开一本笔记本，桌上还有手机、笔筒和小盆栽，背景是书架和窗户。\",\"emotion\":\"happy\",\"person_emotions\":{\"P1\":\"happy\",\"P2\":\"neutral\"}}"
+    },
+    {
+      "scenario": "wave_greet",
+      "ttft_ms": 199.493,
+      "latency_ms": 749.578,
+      "bound_answer": "左边穿灰色卫衣的男生（张三）正在挥手打招呼",
+      "bound_summary": "左边穿灰色卫衣的男生（张三）坐在木桌前，左手握蓝色马克杯，右手举起挥手，面前有笔记本电脑和笔筒。右边穿米色开衫的女生（李四）坐在桌旁，面前摊开笔记本，桌上放着手机和铅笔。背景有书架、绿植和明亮窗户。",
+      "raw_json": "{\"semantic_answer\":\"左边穿灰色卫衣的男生【1】正在挥手打招呼\",\"scene_summary\":\"左边穿灰色卫衣的男生【1】坐在木桌前，左手握蓝色马克杯，右手举起挥手，面前有笔记本电脑和笔筒。右边穿米色开衫的女生【2】坐在桌旁，面前摊开笔记本，桌上放着手机和铅笔。背景有书架、绿植和明亮窗户。\",\"emotion\":\"happy\",\"person_emotions\":{\"P1\":\"happy\",\"P2\":\"neutral\"}}"
+    },
+    {
+      "scenario": "expr_shift",
+      "ttft_ms": 198.752,
+      "latency_ms": 694.125,
+      "bound_answer": "",
+      "bound_summary": "左边穿灰色卫衣的男生（张三）坐在桌前，左手握着蓝色马克杯，右手举起向镜头挥手，笑容明显。右边穿米色针织开衫的女生（李四）双手放在摊开的笔记本旁，安静注视前方。桌上有笔记本电脑、手机、笔筒和小盆栽，背景是书架和明亮窗户。",
+      "raw_json": "{\"semantic_answer\":\"\",\"scene_summary\":\"左边穿灰色卫衣的男生【1】坐在桌前，左手握着蓝色马克杯，右手举起向镜头挥手，笑容明显。右边穿米色针织开衫的女生【2】双手放在摊开的笔记本旁，安静注视前方。桌上有笔记本电脑、手机、笔筒和小盆栽，背景是书架和明亮窗户。\",\"emotion\":\"happy\",\"person_emotions\":{\"P1\":\"happy\",\"P2\":\"neutral\"}}"
+    }
+  ]
+}

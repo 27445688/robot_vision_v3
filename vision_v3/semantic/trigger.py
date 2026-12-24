@@ -64,14 +64,19 @@ class SemanticTriggerPolicy:
         self._running: dict[str, WorldSnapshot] = {}  # covered by the background look in progress
         self._handled_events: dict[str, int] = {}  # event -> last device_ts_ms at which it was seen
 
-    def question_asked(self, now_ms: int) -> None:
+    def background_finished(self) -> None:
+        """The background look finished normally, so its events are no longer in flight."""
+        self._running = {}
+
+    def question_asked(self, now_ms: int, *, interrupted_background: bool = True) -> None:
         """An answer describes the scene as well, so it restarts the background interval.
 
         A background look that it interrupts is made up for only if it was about something urgent.
         """
         self._last_look_ms = now_ms
-        interrupted = {event: seen_in for event, seen_in in self._running.items() if _urgent(event)}
-        self._pending = {**interrupted, **self._pending}
+        if interrupted_background:
+            interrupted = {event: seen_in for event, seen_in in self._running.items() if _urgent(event)}
+            self._pending = {**interrupted, **self._pending}
         self._running = {}
 
     def shown_to_model(self, events: list[str], now_ms: int) -> None:

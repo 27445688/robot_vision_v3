@@ -334,6 +334,35 @@ def test_a_wave_takes_over_from_a_background_look_and_answers_for_it(robot) -> N
     asyncio.run(run())
 
 
+def test_completed_urgent_look_is_not_replayed_when_question_follows(robot) -> None:
+    corridor = _Corridor()
+    vlm = _Vlm()
+    r = robot(vlm, scene=corridor)
+
+    async def run() -> None:
+        await r.frames(2.0)  # earlier frames without person_7
+        corridor.walker = (7, 1000.0)
+        frame_id = await corridor.until_event(r, "person_passing")
+        assert (r.heard[-1].frame_id, r.heard[-1].events[0]) == (frame_id, "person_passing:person_7:moving_left")
+
+        # Ask immediately after the urgent look finished, before another frame arrives, about an
+        # earlier moment so the question's chosen view does not show person_7 (no shown_to_model match)
+        answer = await r.say("桌上有什么", speech_started_ago_ms=1800, speech_ended_ago_ms=900)
+        assert answer.semantic_answer == "答:桌上有什么"
+        assert "person_7" not in {p.person_id for p in answer.people}
+        corridor.walker = None
+        await r.frames(0.3)
+        await asyncio.sleep(0.02)
+        passing_looks = [
+            fb
+            for fb in r.heard
+            if fb.trigger == "scene_change" and fb.events and fb.events[0].startswith("person_passing:person_7")
+        ]
+        assert len(passing_looks) == 1
+
+    asyncio.run(run())
+
+
 def test_background_looks_of_all_robots_leave_room_for_questions(robot) -> None:
     vlm = _Vlm(background=0.2)
     r = robot(vlm, max_concurrency=4)
