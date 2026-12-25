@@ -8,8 +8,8 @@
 
 | 通道 | 地址 | 用途 |
 | :--- | :--- | :--- |
-| 机器人 WebSocket | `/ws/v3/robot/{robot_id}` | 接收人物和人脸坐标（目前关闭）；画面不走 LiveKit 时，也在这里上传 |
-| 大脑 WebSocket | `/ws/v3/brain/{robot_id}` | 发送语音文本和指令，接收画面描述和情绪 |
+| 机器人 WebSocket | `/ws/v3/robot/{robot_id}` | 接收人物和人脸坐标；画面不走 LiveKit 时，也在这里上传 |
+| 大脑 WebSocket | `/ws/v3/brain/{robot_id}` | 发送语音文本和指令，接收画面描述、情绪、人物和人脸坐标 |
 | HTTP | `/api/v3/*` | 调试、管理，或不便使用长连接的场景 |
 
 默认端口 8780。Python 端可直接使用 `edge_sender`（机器人）和 `brain_sdk`（大脑），两者都带断线重连和心跳。
@@ -22,7 +22,7 @@
 
 ## 2. 公共约定
 
-- **坐标**：画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，双目时指左目画面。坐标只出现在发给机器人的 `gaze_target` 里，发给大脑的消息都不带坐标。V3 不输出转头角度。
+- **坐标**：画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，双目时指左目画面。坐标只出现在 `gaze_target` 里，大脑和机器人收到的一样。V3 不输出转头角度。
 - **上传的角度**：`neck_yaw_deg`、`doa_deg` 以机器人正前方为 0°，**左正右负**；`neck_pitch_deg` **上正下负**。
 - **距离 `distance_m`**：沿相机光轴的深度，单位米。`depth_source` 说明来源：`stereo` 是双目深度，`mono_prior` 是单目按人体尺寸估计，`none` 表示没有距离。
 - **时间**：语音、指令和遥测都按到达 V3 的时刻计时，**各端时钟不需要同步**。请求里的 `ts_ms` 可以省略。
@@ -30,7 +30,7 @@
 
 ## 3. 机器人通道
 
-**坐标目前不发送。** `calibration.json` 的 `attention.send_gaze_target` 为 `true` 时，才会有下面的 `gaze_target`，打开方法见 [README](../README.md#给机器人发坐标)。
+坐标默认发送，关掉的方法见 [README](../README.md#坐标)。
 
 画面由 V3 从 LiveKit 取时，机器人只需连上这个通道接收坐标，不用上传任何东西。
 
@@ -136,6 +136,7 @@
 | :--- | :--- |
 | `look_at` | 改为跟踪 `target_person_id` 或 `target_name`，`ttl_ms` 后过期（默认 8000）。坐标关闭时，只影响 V3 把谁当作对话对象 |
 | `ask_vision` | 就画面提问，问题放在 `question`。刚转过头时加 `"fresh_frame": true`，只用收到请求之后的新画面 |
+| `remember_face` / `forget_face` / `list_faces` | 记住、忘掉、列出认识的人，见[下文](#记住和忘掉一个人) |
 | `release_gaze` / `cancel_directive` | 取消指定的跟踪对象 |
 
 每条指令都会回复 `directive_result`：
@@ -154,11 +155,60 @@
 
 另外支持 `get_state`（回复 `session_state`）和 `ping`。
 
+### 记住和忘掉一个人
+
+```json
+{
+  "type": "directive",
+  "payload": {"request_id": "req_43", "action": "remember_face", "target_name": "小明"}
+}
+```
+
+- `remember_face`：从接下来的画面里学会这张脸，叫他 `target_name`。学的是 `target_person_id` 指定的人，不填就是当前的对话对象。对方正对镜头时约 2 秒回复，最多 10 秒。同一台机器人一次只能记一个人。
+- `forget_face`：忘掉 `target_name`，同一租户的所有机器人立即不再叫这个名字。
+- `list_faces`：列出认识的人。
+
+记住和列出的结果分别是：
+
+```json
+{
+  "type": "directive_result",
+  "robot_id": "robot_a",
+  "result": {"ok": true, "request_id": "req_43", "action": "remember_face", "name": "小明", "person_id": "person_1", "views": 10}
+}
+```
+
+```json
+{
+  "type": "directive_result",
+  "robot_id": "robot_a",
+  "result": {
+    "ok": true,
+    "request_id": "req_44",
+    "action": "list_faces",
+    "people": [{"name": "小明", "views": 10, "remembered_at_ms": 1792000001420}]
+  }
+}
+```
+
+`ok` 为 `false` 时，`error` 说明原因：
+
+| `error` | 含义 |
+| :--- | :--- |
+| `face_not_clear` | 10 秒内没有看到足够清楚的正脸。请对方靠近、正对镜头 |
+| `no_person` / `no_frame` | 没有可以记的人 / 没有画面 |
+| `already_known` | 已经认识这张脸，`name` 是他现在的名字。要改名，先忘掉再记 |
+| `name_taken` | 这个名字已经属于另一张脸 |
+| `invalid_name` | 名字为空、超过 40 个字，或者含有标点、换行等符号（`·`、`-`、空格可以用） |
+| `busy` | 正在记另一个人 |
+| `not_known` | 要忘掉的名字不在库里 |
+
 ### 下行
 
 | `type` | 时机 |
 | :--- | :--- |
 | `vision_feedback` | 每次看图结束，无论由画面、语音还是对方的指令触发 |
+| `gaze_target` | 每处理完一帧，以及跟踪对象被指令改变时；与机器人通道的相同。大脑来不及接收时只保留最新一帧 |
 | `gaze_summary` | 跟踪对象、状态、人数或事件变化时立即推送，其余按 `gaze_summary_hz` 推送；内容是跟踪对象加每个人的简要状态，不含坐标 |
 | `session_state` / `directive_result` / `asr_ack` / `pong` / `error` | 对应请求的回复 |
 
@@ -198,7 +248,7 @@
 }
 ```
 
-- 只发给机器人，默认关闭，见[第 3 节](#3-机器人通道)。
+- 大脑和机器人都会收到。WebSocket 外层信封为 `{"type": "gaze_target", "robot_id", "frame_id", "gaze_target", "compat_v2"}`；因指令改变跟踪对象时，信封里是 `"source": "directive"`，没有 `compat_v2`。
 - `target_person_id` 是正在跟踪的人，`face_box` 和 `body_box` 是他在这一帧里的坐标。`people` 列出画面里的所有人。
 - `face_box` 为 `null` 表示这一帧看不到脸，例如背对镜头，此时可以改用 `body_box`。
 - `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，说明为什么跟踪这个人，见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
@@ -307,12 +357,13 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 | `POST /api/v3/embedded/frame`、`/api/v3/embedded/telemetry` | 上传画面（Base64）、遥测 |
 | `POST /api/v3/brain/asr`、`/api/v3/brain/directive` | 语音文本、指令，结果在响应中返回 |
 | `GET` / `PATCH /api/v3/calibration` | 查看、热更新阈值 |
-| `GET /api/v3/gallery/{tenant_id}/people` | 列出已注册的人 |
-| `POST /api/v3/gallery/register`、`/api/v3/gallery/delete` | 注册、删除人脸 |
+| `GET /api/v3/faces/{tenant_id}` | 列出认识的人 |
+| `POST /api/v3/faces/{tenant_id}` | 用照片记住一个人：`{"name", "photos_jpeg_b64": [...]}`，照片里只能有他一个人。照片不保存；同名的会被替换 |
+| `DELETE /api/v3/faces/{tenant_id}/{name}` | 忘掉一个人 |
 
 ## 8. 从 v2 迁移
 
 `compat_v2.enabled=true`（默认）时，V3 会同步输出 v2 报文，机器人和大脑可以各自安排迁移时间：
 
-- 打开坐标后，每帧的 `gaze_target` 消息在 `compat_v2` 中附带 `vision_people`（`vision.people`，含每个人的 `bbox` 和 `face_bbox`）、`legacy_face` 和 `legacy_gesture`（`vision.perception`）。
+- 每帧的 `gaze_target` 消息在 `compat_v2` 中附带 `vision_people`（`vision.people`，含每个人的 `bbox` 和 `face_bbox`）、`legacy_face` 和 `legacy_gesture`（`vision.perception`）。
 - 每条 `vision_feedback` 在 `compat_v2` 中附带 `visualllm_v2`，其中 `facts` 会裁剪到 1100 字节以内。

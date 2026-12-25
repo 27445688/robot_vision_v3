@@ -225,7 +225,7 @@ async def run_colocated_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         srv = srv.model_copy(
             update={
                 "service": srv.service.model_copy(update={"clock_log_path": None}),
-                "gallery": GalleryConfig(root=str(Path(tmp) / "gal"), state_root=str(Path(tmp) / "state")),
+                "gallery": GalleryConfig(path=str(Path(tmp) / "faces.sqlite3")),
             }
         )
         cal_store = LiveCalibrationStore()
@@ -242,8 +242,8 @@ async def run_colocated_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             h, w = left_bgr.shape[:2]
             crop_p1 = left_bgr[int(h * 0.10) : int(h * 0.45), int(w * 0.24) : int(w * 0.48)]
             crop_p2 = left_bgr[int(h * 0.20) : int(h * 0.50), int(w * 0.58) : int(w * 0.78)]
-            reg1 = mgr.gallery_manager.register(tenant_id="default", face_id="user_01", name="张三", crops_bgr=[crop_p1])
-            reg2 = mgr.gallery_manager.register(tenant_id="default", face_id="user_02", name="李四", crops_bgr=[crop_p2])
+            reg1 = mgr.faces.remember_photos("default", "张三", [crop_p1])
+            reg2 = mgr.faces.remember_photos("default", "李四", [crop_p2])
 
             # Warmup 2 frames through all 3 GPU branches
             warm_sess = mgr.get_or_create("warmup_robot")

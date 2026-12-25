@@ -2,10 +2,12 @@
 
 Connects an LLM / Dialog Brain backend directly to Robot Vision V3 without routing through
 the embedded robot process:
-  - Receives real-time ``vision_feedback`` (scene changes, wave greetings, expression shifts, ASR)
-    and rate-capped ``gaze_summary`` updates via async/sync callbacks.
-  - Sends typed ``send_asr()``, ``look_at()``, ``ask_vision()``, ``release_gaze()``, and
-    ``request_state()`` commands (with optional awaitable request/response futures).
+  - Receives real-time ``vision_feedback`` (scene changes, wave greetings, expression shifts, ASR),
+    ``gaze_target`` with everybody's position in every frame, and rate-capped ``gaze_summary``
+    updates via async/sync callbacks.
+  - Sends typed ``send_asr()``, ``look_at()``, ``ask_vision()``, ``release_gaze()``,
+    ``remember_face()``, ``forget_face()``, ``list_faces()`` and ``request_state()`` commands (with
+    optional awaitable request/response futures).
   - Handles optional Bearer token auth, loopback proxy bypass, heartbeat ping, and exponential
     backoff auto-reconnect on network drops.
 """
@@ -19,7 +21,7 @@ from dataclasses import dataclass, field
 import json
 import os
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 import uuid
 
@@ -46,6 +48,7 @@ class BrainStreamStats:
     reconnect_count: int = 0
     feedback_received: int = 0
     gaze_summary_received: int = 0
+    positions_received: int = 0
     directive_results_received: int = 0
     asr_acks_received: int = 0
     errors: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=200))
@@ -71,6 +74,7 @@ class BrainVisionWsClient:
         heartbeat_interval_s: float = 0.0,
         on_feedback: Callable[[dict[str, Any]], Any] | None = None,
         on_gaze_summary: Callable[[dict[str, Any]], Any] | None = None,
+        on_positions: Callable[[dict[str, Any]], Any] | None = None,
         on_session_state: Callable[[dict[str, Any]], Any] | None = None,
         on_directive_result: Callable[[dict[str, Any]], Any] | None = None,
         on_error: Callable[[dict[str, Any]], Any] | None = None,
@@ -88,6 +92,7 @@ class BrainVisionWsClient:
         self.heartbeat_interval_s = max(0.0, float(heartbeat_interval_s))
         self._on_feedback = on_feedback
         self._on_gaze_summary = on_gaze_summary
+        self._on_positions = on_positions
         self._on_session_state = on_session_state
         self._on_directive_result = on_directive_result
         self._on_error = on_error
@@ -193,6 +198,9 @@ class BrainVisionWsClient:
             self.stats.gaze_summary_received += 1
             self.stats.last_gaze_summary = msg
             await self._dispatch_cb(self._on_gaze_summary, msg)
+        elif mtype == "gaze_target":
+            self.stats.positions_received += 1
+            await self._dispatch_cb(self._on_positions, msg)
         elif mtype == "vision_feedback":
             self.stats.feedback_received += 1
             self.stats.last_feedback = msg.get("feedback")
@@ -422,6 +430,35 @@ class BrainVisionWsClient:
             request_id=request_id or f"rel_{uuid.uuid4().hex[:10]}",
             action="release_gaze",
             ts_ms=int(time.time() * 1000),
+        )
+        return await self.send_directive(directive, wait_timeout_s=wait_timeout_s)
+
+    async def remember_face(
+        self, name: str, *, target_person_id: str | None = None, wait_timeout_s: float | None = 15.0
+    ) -> dict[str, Any] | None:
+        """Have V3 learn the face of whoever the robot is talking with. It takes two seconds of looking
+        into the camera, and gives up after ten."""
+        return await self._face_directive("remember_face", wait_timeout_s, name, target_person_id)
+
+    async def forget_face(self, name: str, *, wait_timeout_s: float | None = 5.0) -> dict[str, Any] | None:
+        return await self._face_directive("forget_face", wait_timeout_s, name)
+
+    async def list_faces(self, *, wait_timeout_s: float | None = 5.0) -> dict[str, Any] | None:
+        return await self._face_directive("list_faces", wait_timeout_s)
+
+    async def _face_directive(
+        self,
+        action: Literal["remember_face", "forget_face", "list_faces"],
+        wait_timeout_s: float | None,
+        name: str | None = None,
+        person_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        directive = VisionDirective(
+            robot_id=self.robot_id,
+            request_id=f"face_{uuid.uuid4().hex[:10]}",
+            action=action,
+            target_name=name,
+            target_person_id=person_id,
         )
         return await self.send_directive(directive, wait_timeout_s=wait_timeout_s)
 

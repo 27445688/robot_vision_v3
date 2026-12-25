@@ -37,16 +37,9 @@ class FrameIngestRequest(BaseModel):
     image_jpeg_b64: str = Field(..., min_length=8)
 
 
-class FaceRegisterRequest(BaseModel):
-    tenant_id: str = "default"
-    face_id: str = Field(..., min_length=1)
+class RememberFaceRequest(BaseModel):
     name: str = Field(..., min_length=1)
-    crops_jpeg_b64: list[str] = Field(..., min_length=1)
-
-
-class FaceDeleteRequest(BaseModel):
-    tenant_id: str = "default"
-    face_id: str = Field(..., min_length=1)
+    photos_jpeg_b64: list[str] = Field(..., min_length=1)  # nobody else may be in them
 
 
 _PROTECTED_DOC_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
@@ -246,30 +239,25 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"version": ver, "calibration": mgr.calibration_store.current.model_dump()}
 
-    # --- Multi-Tenant Face Gallery Management ---
+    # --- The people a tenant's robots know by their face ---
 
-    @app.get("/api/v3/gallery/{tenant_id}/people")
-    def list_people(tenant_id: str) -> dict[str, Any]:
-        return {"tenant_id": tenant_id, "people": mgr.gallery_manager.gallery_for(tenant_id).list_people()}
+    @app.get("/api/v3/faces/{tenant_id}")
+    def list_faces(tenant_id: str) -> dict[str, Any]:
+        return {"tenant_id": tenant_id, "people": mgr.faces.people(tenant_id)}
 
-    @app.post("/api/v3/gallery/register")
-    def register_face(payload: FaceRegisterRequest) -> dict[str, Any]:
+    @app.post("/api/v3/faces/{tenant_id}")
+    def remember_face(tenant_id: str, payload: RememberFaceRequest) -> dict[str, Any]:
         try:
-            crops = [_decode_jpeg_b64_to_bgr(item) for item in payload.crops_jpeg_b64]
-            result = mgr.gallery_manager.register(
-                tenant_id=payload.tenant_id,
-                face_id=payload.face_id,
-                name=payload.name,
-                crops_bgr=crops,
-            )
-            return {"ok": True, "result": result}
+            photos = [_decode_jpeg_b64_to_bgr(photo) for photo in payload.photos_jpeg_b64]
+            return {"ok": True, **mgr.faces.remember_photos(tenant_id, payload.name, photos)}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/v3/gallery/delete")
-    def delete_face(payload: FaceDeleteRequest) -> dict[str, Any]:
-        result = mgr.gallery_manager.delete(tenant_id=payload.tenant_id, face_id=payload.face_id)
-        return {"ok": True, "result": result}
+    @app.delete("/api/v3/faces/{tenant_id}/{name}")
+    def forget_face(tenant_id: str, name: str) -> dict[str, Any]:
+        if not mgr.faces.forget(tenant_id, name):
+            raise HTTPException(status_code=404, detail="not_known")
+        return {"ok": True, "name": name}
 
     # --- Bidirectional Real-Time Robot & Brain WebSockets ---
 

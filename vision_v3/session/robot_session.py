@@ -23,7 +23,8 @@ from vision_v3.contracts.messages import (
 from vision_v3.core.clock import ClockRecorder, PipelineSpan
 from vision_v3.core.frame_ring import FrameRing
 from vision_v3.core.types import Detection3D, FaceObservation, Person3D, StereoFrame, WorldSnapshot
-from vision_v3.gallery.manager import MultiTenantGalleryManager
+from vision_v3.gallery import enrollment as learning
+from vision_v3.gallery import FaceLibrary, clean_name
 from vision_v3.inference.backends import DetPoseRawOutput
 from vision_v3.inference.pool import SharedGpuInferencePool, build_stereo_input
 from vision_v3.perception.fusion import PersonFaceReIDFusion
@@ -73,7 +74,7 @@ class RobotSession:
         *,
         gpu_pool: SharedGpuInferencePool,
         semantic_service: UnifiedSemanticService,
-        gallery_manager: MultiTenantGalleryManager,
+        faces: FaceLibrary,
         calibration_store: LiveCalibrationStore,
         clock_recorder: ClockRecorder,
         compat_adapter: LegacyV2CompatAdapter | None = None,
@@ -83,7 +84,7 @@ class RobotSession:
         self.profile = profile
         self.gpu_pool = gpu_pool
         self.semantic_service = semantic_service
-        self.gallery_manager = gallery_manager
+        self.faces = faces
         self.calibration_store = calibration_store
         self.clock_recorder = clock_recorder
         self.compat_adapter = compat_adapter
@@ -113,6 +114,7 @@ class RobotSession:
         self._semantic_inflight: asyncio.Task[None] | None = None  # delivers the running background look
         self._exchanges: deque[list[Any]] = deque(maxlen=3)  # when, what the user said, what was answered
         self._annoyance = AnnoyanceCheck()
+        self._enrollment: learning.Enrollment | None = None  # whose face is being learned right now
         self._last_attention: AttentionDecision | None = None
         self._last_feedback: VisionFeedback | None = None
         self._pending_async_feedback: tuple[WorldSnapshot, VisionFeedback] | None = None
@@ -134,7 +136,7 @@ class RobotSession:
 
     @property
     def sends_positions(self) -> bool:
-        """Whether the robot is told whom to follow; can be switched while the service is running."""
+        """Whether robot and brain are told where people are; can be switched while V3 is running."""
         return self.calibration_store.current.attention.send_gaze_target
 
     def update_telemetry(self, telemetry: EmbeddedTelemetry) -> None:
@@ -233,6 +235,8 @@ class RobotSession:
         people = det_out.people[: self.gpu_pool.config.det_pose.max_people_per_frame]
         if not people:
             return False
+        if self._enrollment is not None:
+            return True
         if self._last_face_reid_ms <= 0 or now_ms < self._last_face_reid_ms:
             return True
         elapsed_ms = now_ms - self._last_face_reid_ms
@@ -406,9 +410,14 @@ class RobotSession:
                 faces=faces,
                 now_ms=frame.device_ts_ms,
                 thresholds=cal.identity,
-                matcher=lambda emb: self.gallery_manager.match(tenant, emb),
+                matcher=lambda emb: self.faces.match(tenant, emb),
+                is_known=lambda name: self.faces.knows(tenant, name),
                 face_reid_skipped=(fast.face_reid is None),
             )
+            if self._enrollment is not None and not frame.head_moving:
+                self._enrollment.look(
+                    people, frame.device_ts_ms, same_face=cal.identity.face_similarity_threshold
+                )
 
             # Assign metric 3D coordinates (stereo depth if available, else smoothed monocular biometric prior)
             active_ids: set[str] = set()
@@ -597,6 +606,9 @@ class RobotSession:
         speaker: Person3D | None = None,
         previous: Exchange | None = None,
     ) -> VisionFeedback:
+        for person in view.people:  # the frame may be older than the wish to be forgotten
+            if person.name is not None and not self.faces.knows(self.profile.tenant_id, person.name):
+                person.name, person.identity_state, person.identity_confidence = None, "unknown", None
         attention: AttentionDecision = view.attention
         if events is not None:
             attention = replace(attention, events=events)
@@ -761,6 +773,9 @@ class RobotSession:
 
     async def handle_directive(self, directive: VisionDirective) -> dict[str, Any]:
         self._last_active_mono = time.monotonic()
+        if directive.action in ("remember_face", "forget_face", "list_faces"):
+            result = await self._handle_face_directive(directive)
+            return {"request_id": directive.request_id, "action": directive.action, **result}
         cal = self.calibration_store.current
         asked_ms = self.clock_ms()
         newest = self._current_view()
@@ -790,6 +805,57 @@ class RobotSession:
             if feedback.error is not None:
                 result["error"] = feedback.error
         return result
+
+    async def _handle_face_directive(self, directive: VisionDirective) -> dict[str, Any]:
+        tenant = self.profile.tenant_id
+        if directive.action == "list_faces":
+            return {"ok": True, "people": self.faces.people(tenant)}
+        name = clean_name(directive.target_name)
+        if name is None:
+            return {"ok": False, "error": "invalid_name"}
+        if directive.action == "remember_face":
+            return await self._remember_face(name, directive.target_person_id)
+        if not await asyncio.to_thread(self.faces.forget, tenant, name):
+            return {"ok": False, "error": "not_known", "name": name}
+        self._exchanges.clear()  # earlier answers may contain the name
+        self._last_feedback = None
+        return {"ok": True, "name": name}
+
+    async def _remember_face(self, name: str, person_id: str | None) -> dict[str, Any]:
+        """Learn the face of ``person_id``, or of whoever the robot is talking with, from the next frames."""
+        if self._enrollment is not None:
+            return {"ok": False, "error": "busy"}
+        view = self._current_view()
+        if view is None:
+            return {"ok": False, "error": "no_frame"}
+        person = view.find_person(person_id or view.attention.command.target_person_id or "")
+        if person is None:
+            return {"ok": False, "error": "no_person"}
+        if person.name is not None and person.identity_state == "identified":
+            return {"ok": False, "error": "already_known", "name": person.name}
+
+        self._enrollment = enrollment = learning.Enrollment(person.person_id)
+        try:
+            await asyncio.wait_for(enrollment.complete.wait(), learning.TIME_LIMIT_S)
+        except TimeoutError:
+            pass  # there may be enough views all the same
+        finally:
+            self._enrollment = None
+        if len(enrollment.views) < learning.ENOUGH_VIEWS:
+            return {"ok": False, "error": "face_not_clear"}
+
+        tenant, thresholds = self.profile.tenant_id, self.calibration_store.current.identity
+        known, score, margin = self.faces.match(tenant, enrollment.average())
+        if score >= thresholds.face_similarity_threshold and margin >= thresholds.face_min_margin:
+            return {"ok": False, "error": "already_known", "name": known}
+        if self.faces.knows(tenant, name):
+            return {"ok": False, "error": "name_taken", "name": name}  # a different face has it
+        stored = await asyncio.to_thread(self.faces.remember, tenant, name, enrollment.views)
+        newest = self.frame_ring.latest()
+        self.fusion.name_person(
+            person.person_id, name, newest.frame.device_ts_ms if newest is not None else 0, thresholds
+        )
+        return {"ok": True, "person_id": person.person_id, **stored}
 
     def cancel_background_tasks(self) -> None:
         """Cancel any in-flight background stereo/semantic tasks safely from any thread."""

@@ -8,7 +8,7 @@ Supports high-frequency (15-30 Hz) embedded uplink and real-time cloud downlink:
   - Text JSON uplink messages (keyed by ``"type"``):
       ``telemetry``, ``frame`` (Base64 fallback), ``asr``, ``directive``, ``ping``.
   - Real-time serialized downlink pushes:
-      ``gaze_target`` (fast layer, 15-30 Hz, only while ``attention.send_gaze_target`` is on),
+      ``gaze_target`` (fast layer, 15-30 Hz, unless ``attention.send_gaze_target`` is switched off),
       ``vision_feedback`` (instant async Qwen4 push on scene_change/wave/expression/ASR without
       waiting for the next frame),
       ``directive_result``, ``pong``, ``error``.
@@ -43,6 +43,7 @@ from vision_v3.gateway.auth import check_ws_auth
 from vision_v3.perception.stereo import split_sxs_stereo
 from vision_v3.semantic.marks import choose_marks
 from vision_v3.session.manager import SessionManager
+from vision_v3.session.robot_session import RobotSession
 
 try:
     import cv2 as _cv2
@@ -125,6 +126,23 @@ def _build_stereo_frame(meta: StereoFrameMeta, raw_jpeg: bytes, received_ts_ms: 
         neck_pitch_deg=meta.neck_pitch_deg,
         head_moving=meta.head_moving,
     )
+
+
+def _positions_message(
+    session: RobotSession, snapshot: WorldSnapshot, attention: AttentionDecision, source: str
+) -> dict[str, Any]:
+    """Whom V3 follows and where everybody is in this frame, the same for the robot and the brain."""
+    message: dict[str, Any] = {
+        "type": "gaze_target",
+        "robot_id": session.robot_id,
+        "frame_id": snapshot.frame.frame_id,
+        "gaze_target": attention.command.model_dump(),
+    }
+    if source == "directive":
+        message["source"] = source
+    else:
+        message["compat_v2"] = session.compat_payloads(snapshot, attention)
+    return message
 
 
 async def handle_robot_websocket(
@@ -240,15 +258,7 @@ async def handle_robot_websocket(
                 return
         elif local_gaze_directive_ids:
             return
-        await safe_send(
-            {
-                "type": "gaze_target",
-                "robot_id": rid,
-                "frame_id": snapshot.frame.frame_id,
-                "source": "directive",
-                "gaze_target": attention.command.model_dump(),
-            }
-        )
+        await safe_send(_positions_message(session, snapshot, attention, source))
 
     async def result_worker() -> None:
         """Positions for every frame that reached V3 another way, e.g. from its own LiveKit camera."""
@@ -259,15 +269,7 @@ async def handle_robot_websocket(
             if item is None:
                 continue
             snapshot, attention = item
-            await safe_send(
-                {
-                    "type": "gaze_target",
-                    "robot_id": rid,
-                    "frame_id": snapshot.frame.frame_id,
-                    "gaze_target": attention.command.model_dump(),
-                    "compat_v2": session.compat_payloads(snapshot, attention),
-                }
-            )
+            await safe_send(_positions_message(session, snapshot, attention, "frame"))
 
     session.set_async_feedback_handler(on_async_feedback)
     session.add_feedback_listener(on_external_feedback)
@@ -570,7 +572,8 @@ async def handle_brain_websocket(
     Allows the LLM/Dialog Brain backend to connect independently of the embedded robot:
       - Uplink: ``asr``, ``directive``, ``get_state``, ``ping``
       - Downlink: real-time ``vision_feedback`` (from scene_change/wave/expr/ASR/directive),
-        non-blocking change-driven + rate-capped ``gaze_summary``, ``directive_result``,
+        ``gaze_target`` for every frame, as on the robot channel, non-blocking change-driven +
+        rate-capped ``gaze_summary``, ``directive_result``,
         ``asr_ack``, ``session_state``, ``pong``, ``error``.
     """
     if not check_ws_auth(websocket, mgr.server_config.service.auth_token_env):
@@ -599,7 +602,7 @@ async def handle_brain_websocket(
     local_directive_ids: set[str] = set()
     bg_tasks: set[asyncio.Task[Any]] = set()
 
-    # Non-blocking 1-slot gaze mailbox so a slow Brain TCP link NEVER blocks RobotSession.process_frame()
+    # Only the newest frame waits here, so a slow link to the brain loses frames instead of delaying them
     latest_gaze_slot: dict[str, Any] = {"item": None}
     gaze_ready = asyncio.Event()
     last_sent_sig: tuple[Any, ...] | None = None
@@ -675,6 +678,8 @@ async def handle_brain_websocket(
                     break
                 latest_gaze_slot["item"] = None
                 snap, attn, src = item
+                if session.sends_positions and not await safe_send(_positions_message(session, snap, attn, src)):
+                    break
                 cmd = attn.command
                 sig = (
                     cmd.target_person_id,

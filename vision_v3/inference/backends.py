@@ -82,7 +82,6 @@ class DetPoseBatchBackend(Protocol):
 class FaceReIDBatchBackend(Protocol):
     def infer_batch(self, items: list[FaceReIDInput], bucket_size: int) -> list[FaceReIDRawOutput]: ...
     def embed_crop(self, face_bgr: np.ndarray) -> np.ndarray | None: ...
-    def weights_signature(self) -> dict[str, Any]: ...
 
 
 class StereoDepthBatchBackend(Protocol):
@@ -256,9 +255,6 @@ class FakeFaceReIDBackend:
         self.simulated_base_ms = simulated_base_ms
         self.simulated_per_item_ms = simulated_per_item_ms
         self.calls = 0
-
-    def weights_signature(self) -> dict[str, Any]:
-        return {"backend": "fake_arcface", "dim": self.dim, "version": "v3-test"}
 
     def embed_crop(self, face_bgr: np.ndarray) -> np.ndarray | None:
         if face_bgr is None or face_bgr.size == 0:
@@ -439,9 +435,6 @@ class TensorRTFaceReIDBackend:
 
     def close(self) -> None:
         self._impl.close()
-
-    def weights_signature(self) -> dict[str, Any]:
-        return self._impl.weights_signature()
 
     def embed_crop(self, face_bgr: np.ndarray) -> np.ndarray | None:
         return self._impl.embed_crop(face_bgr)

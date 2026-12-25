@@ -1,7 +1,6 @@
-"""Multi-tenant incremental face gallery with weight-signature invalidation and WAL store."""
+"""The people V3 knows by their face, and how it gets to know them."""
 
-from vision_v3.gallery.library import TenantFaceGallery
-from vision_v3.gallery.manager import MultiTenantGalleryManager
-from vision_v3.gallery.operation_store import FaceOperationStore
+from vision_v3.gallery.enrollment import Enrollment
+from vision_v3.gallery.library import FaceLibrary, clean_name
 
-__all__ = ["FaceOperationStore", "MultiTenantGalleryManager", "TenantFaceGallery"]
+__all__ = ["Enrollment", "FaceLibrary", "clean_name"]

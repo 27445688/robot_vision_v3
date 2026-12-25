@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any, Literal
@@ -51,6 +52,13 @@ class FaceReIDPoolConfig(StrictModel):
     max_queue_size: int = Field(default=256, ge=1)
     identified_refresh_ms: int = Field(default=1000, ge=0, le=30000)
     unidentified_refresh_ms: int = Field(default=250, ge=0, le=30000)
+
+    @property
+    def recognition_model(self) -> str:
+        """Which network the face vectors come from, whatever format or precision it is stored in."""
+        if self.backend == "fake":
+            return "fake"
+        return re.sub(r"_(fp16|fp32|int8)$", "", Path(self.face_recog_model).stem)
 
     @field_validator("batch_buckets")
     @classmethod
@@ -110,15 +118,12 @@ class SemanticVlmConfig(StrictModel):
     fallback_api_key_env: str = "DASHSCOPE_API_KEY"
 
 
-class GalleryConfig(StrictModel):
-    root: str = "data/galleries"
-    state_root: str = "runtime_state/galleries"
-    default_tenant: str = "default"
-    embedding_model: str = "arcface_r100"
-    registration_samples: int = Field(default=12, ge=3, le=50)
-    registration_timeout_ms: int = Field(default=120000, ge=5000)
-    registration_idle_timeout_ms: int = Field(default=30000, ge=3000)
-    registration_index_timeout_ms: int = Field(default=60000, ge=5000)
+class GalleryConfig(BaseModel):
+    """Where the faces are kept. Settings of the earlier library are ignored, like its files."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = "data/faces.sqlite3"
 
 
 class CompatV2Config(StrictModel):
@@ -191,9 +196,9 @@ class AttentionWeights(StrictModel):
 
 
 class AttentionThresholds(StrictModel):
-    # Whether the robot is told whom to follow and where they are. While off, V3 still works out whom
-    # the robot is talking with, because descriptions and emotions depend on it.
-    send_gaze_target: bool = False
+    # Whether robot and brain are told whom to follow and where everybody is. While off, V3 still works
+    # out whom the robot is talking with, because descriptions and emotions depend on it.
+    send_gaze_target: bool = True
     doa_cone_deg: float = Field(default=22.0, gt=1.0, le=90.0)
     doa_fresh_ms: int = Field(default=1500, ge=100)
     speaker_post_dwell_ms: int = Field(default=3000, ge=0)

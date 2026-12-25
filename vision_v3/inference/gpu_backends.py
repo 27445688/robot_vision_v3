@@ -9,9 +9,7 @@ Implements all 3 stateless shared GPU branches behind ``SharedGpuInferencePool``
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import os
-from pathlib import Path
 import threading
 from typing import Any
 
@@ -19,7 +17,7 @@ import cv2
 import numpy as np
 
 from vision_v3.core.types import Box, Keypoints133
-from vision_v3.inference.trt_runtime import NativeTrtRunner, OnnxGpuRunner, load_gpu_runner, resolve_model_path
+from vision_v3.inference.trt_runtime import NativeTrtRunner, OnnxGpuRunner, load_gpu_runner
 
 # Standard COCO-91 class ID map used by DETR / RF-DETR models (1-indexed with gaps).
 COCO91_LABELS: dict[int, str] = {
@@ -135,15 +133,6 @@ def _preprocess_osnet_crops(crops_bgr: list[np.ndarray], *, width: int = 128, he
         out[idx, 1] = _LUT_IMAGENET_G[im[:, :, 1]]
         out[idx, 2] = _LUT_IMAGENET_B[im[:, :, 0]]
     return out
-
-
-def _file_sig(path: str | Path) -> str:
-    p = resolve_model_path(path)
-    if not p.exists():
-        return f"missing:{p.name}"
-    st = p.stat()
-    h = hashlib.sha256(f"{p.name}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8")).hexdigest()[:12]
-    return f"{p.name}:{st.st_size}:{h}"
 
 
 # ==================== Branch 1: RF-DETR + RTMW-L 133 ====================
@@ -423,13 +412,6 @@ class GpuFaceReIDBackend:
                     runner.close()
                     setattr(self, attr, None)
 
-    def weights_signature(self) -> dict[str, Any]:
-        return {
-            "backend": f"{self.backend}_scrfd_arcface_osnet",
-            "recog_sig": _file_sig(self.face_recog_model),
-            "reid_sig": _file_sig(self.reid_model),
-        }
-
     def _anchors_for_stride(self, stride: int, size: int = 640) -> np.ndarray:
         cached = self._anchor_cache.get(stride)
         if cached is not None:
@@ -569,19 +551,18 @@ class GpuFaceReIDBackend:
         return cv2.resize(crop, (128, 256), interpolation=cv2.INTER_LINEAR)
 
     def embed_crop(self, face_bgr: np.ndarray) -> np.ndarray | None:
+        """The largest face in the picture, None if there is none."""
         if face_bgr is None or face_bgr.size == 0:
             return None
         with self._load_lock:
             self.load()
             arcface = self._arcface
         assert arcface is not None
-        lmk5: np.ndarray | None = None
-        if min(face_bgr.shape[:2]) >= 40:
-            boxes, scores, kps = self._detect_faces_scrfd(face_bgr)
-            if boxes.shape[0] > 0:
-                best = int(np.argmax(scores))
-                lmk5 = kps[best]
-        aligned = self._align_face_bgr_112(face_bgr, lmk5)
+        boxes, _scores, kps = self._detect_faces_scrfd(face_bgr)
+        if boxes.shape[0] == 0:
+            return None
+        largest = int(np.argmax((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])))
+        aligned = self._align_face_bgr_112(face_bgr, kps[largest])
         blob = cv2.dnn.blobFromImage(
             aligned, scalefactor=1.0 / 127.5, size=(112, 112), mean=(127.5, 127.5, 127.5), swapRB=True, crop=False
         )

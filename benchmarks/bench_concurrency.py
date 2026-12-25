@@ -32,7 +32,7 @@ async def run_benchmark(*, num_robots: int = 16, frames_per_robot: int = 12) -> 
             service=ServiceConfig(max_concurrent_robots=max(32, num_robots + 4), clock_log_path=None),
             gpu_pool=GpuPoolConfig(),
             semantic_vlm=SemanticVlmConfig(provider="fake"),
-            gallery=GalleryConfig(root=str(tmp_path / "galleries"), state_root=str(tmp_path / "state")),
+            gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
         )
         # Simulate realistic RTX 4090 FP16 batching curve: fixed launch overhead + tiny per-item delta
         pool = SharedGpuInferencePool(

@@ -2,8 +2,8 @@
 
 本服务在 GPU 上分析机器人的摄像头画面，完成人物检测、姿态、人脸识别和多人注意力判断，然后输出两路结果：
 
-- **给对话大脑**：`vision_feedback`，用户每说完一句话就看一次图，由视觉大模型给出回答、画面描述和情绪。没人说话时，画面有变化也会更新。
-- **给机器人（目前关闭，[需要时打开](#给机器人发坐标)）**：`gaze_target`，每处理一帧发一条，说明正在跟踪谁，以及这个人和他的脸在画面里的坐标。头怎么转由板载算法计算，V3 不输出转头角度。
+- **看到了什么**：`vision_feedback`，用户每说完一句话就看一次图，由视觉大模型给出回答、画面描述和情绪，发给对话大脑。没人说话时，画面有变化也会更新。
+- **人在哪里**：`gaze_target`，每处理一帧发一条，说明正在跟踪谁，以及每个人和他的脸在画面里的坐标，发给对话大脑和机器人。头怎么转由板载算法计算，V3 不输出转头角度。
 
 画面由 V3 自己从 LiveKit 房间取，也可以由机器人推送。用户说的话由大脑推送。
 
@@ -15,7 +15,7 @@
 | :--- | :--- | :--- |
 | 相机 | 单目 RGB，1280×720 | 全局快门双目并排（SxS） |
 | 画面来源 | 机器人通过 WebSocket 推送 | V3 从 LiveKit 房间订阅，见[配置方法](#从-livekit-取画面) |
-| 给机器人发坐标 | 关闭 | 打开后，机器人直接连 V3 接收，见[打开方法](#给机器人发坐标) |
+| 发送坐标 | 打开，大脑和机器人都能收到 | [可以关掉](#坐标) |
 | 服务配置 | `config/server.5090_mono_rgb.json` | `config/server.5090_full_gpu.json` |
 | 快层（每帧运行） | 5 个 TensorRT FP16 引擎：RF-DETR Small、RTMW-L 133 点、SCRFD-10G、ArcFace R50、OSNet-AIN | 另加 Fast-FoundationStereo |
 | 慢层（每句话或画面变化时触发） | llama.cpp 上的 Qwen4-35B-A3B，端口 8888 | 其他 OpenAI 兼容的视觉模型 |
@@ -75,7 +75,8 @@ flowchart TB
     FUS <--> GAL
     FUS --> ATT
     ATT --> SEM
-    ATT -. "gaze_target：坐标（目前关闭）" .-> BOARD
+    ATT -- "gaze_target：坐标" --> Brain
+    ATT -. "机器人直接连 V3 时也发" .-> BOARD
     SEM -- "vision_feedback：描述和情绪" --> Brain
 ```
 
@@ -147,19 +148,27 @@ V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也�
 
 几台机器人共用一路摄像头时，每登记一台就会多分析一遍，只登记正在使用的更省 GPU。
 
-### 给机器人发坐标
+### 坐标
 
-目前关闭：V3 不发送跟踪对象和坐标，画面描述和情绪不受影响。要用时分两步：
+默认打开。每处理一帧，大脑通道和机器人通道都会收到一条 `gaze_target`：正在跟踪谁，画面里每个人的人物框和人脸框。格式见[通信协议](docs/PROTOCOL_V3.md#跟踪对象和坐标-gaze_target)。
 
-1. 打开开关，两种方式任选：
-   - **临时**：执行下面这条命令，立即生效，不用重启；V3 重启后恢复关闭。
+不需要时可以关掉，画面描述和情绪不受影响：
 
-     ```bash
-     curl -X PATCH http://127.0.0.1:8780/api/v3/calibration -H "Authorization: Bearer 你的令牌" -H "Content-Type: application/json" -d "{\"attention\": {\"send_gaze_target\": true}}"
-     ```
+- **临时**：执行下面这条命令，立即生效，不用重启；V3 重启后恢复打开。
 
-   - **长期**：把 `config/calibration.json` 里的 `send_gaze_target` 改成 `true`，然后重启 V3。
-2. 机器人直接连接 V3 的 `/ws/v3/robot/{robot_id}`，每处理一帧会收到一条 `gaze_target`。格式见[通信协议](docs/PROTOCOL_V3.md#跟踪对象和坐标-gaze_target)。
+  ```bash
+  curl -X PATCH http://127.0.0.1:8780/api/v3/calibration -H "Authorization: Bearer 你的令牌" -H "Content-Type: application/json" -d "{\"attention\": {\"send_gaze_target\": false}}"
+  ```
+
+- **长期**：把 `config/calibration.json` 里的 `send_gaze_target` 改成 `false`，然后重启 V3。
+
+### 人脸库
+
+用户说“记住我”时，大脑发一条 `remember_face`，V3 直接从摄像头画面里学会这张脸，约 2 秒；说“忘掉我”时发 `forget_face`，立即生效。指令见[通信协议](docs/PROTOCOL_V3.md#记住和忘掉一个人)。
+
+- 只保存姓名和人脸特征，**不保存照片**，都在 `data/faces.sqlite3` 一个文件里。复制它就是备份，删掉它并重启 V3 就是清空。
+- 同一租户的机器人共用一份，不同租户互相看不到。租户在机器人登记表的 `tenant_id` 里设置，默认都是 `default`。
+- 旧版的 `data/galleries/` 和 `runtime_state/galleries/` 不再使用，也不会迁移。里面有照片，请手动删除。
 
 ### 相机标定
 
@@ -170,7 +179,7 @@ V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也�
 - **鉴权默认关闭。** 没有设置 `VISION_V3_API_TOKEN` 时，所有接口都不校验身份，而服务监听 `0.0.0.0:8780`。
 - **令牌全局共用。** 持有令牌就能访问任意机器人和任意租户的人脸库，也能修改全局阈值。请只发给可信的后端，不要放进机器人固件。
 - **Qwen4 端口默认无鉴权。** `start_qwen4_5090.bat` 监听 `0.0.0.0:8888`。只供本机使用时先 `set HOST=127.0.0.1`；需要共享时设置 `API_KEY`，并把同一个值写入网关的 `VLM_API_KEY`。
-- **人脸库明文存储。** 注册照片和特征保存在 `data/galleries/`，没有加密，也没有保留期限和授权记录。人脸属于敏感个人信息，上线前需要自行补上这些措施。
+- **人脸库没有加密。** `data/faces.sqlite3` 里有姓名和人脸特征，也没有保留期限和授权记录。人脸特征属于敏感个人信息，上线前需要自行补上这些措施。
 
 其余限制见[架构文档的“已知限制”](docs/ARCHITECTURE_V3.md#8-已知限制)。
 

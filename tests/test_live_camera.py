@@ -159,7 +159,7 @@ def manager(tmp_path: Path):
         service=ServiceConfig(clock_log_path=None, auth_token_env=None),
         gpu_pool=GpuPoolConfig(stereo_depth=StereoDepthPoolConfig(backend="disabled")),
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     robots = {
         "annie-a": RobotProfile(live_camera=LiveCameraConfig(room="room-1", source="camera-a", max_fps=60)),
@@ -319,8 +319,6 @@ def _received_so_far(ws: _InMemoryWebSocket) -> list[dict[str, Any]]:
 def test_robot_gets_positions_and_brain_gets_answers_for_frames_v3_fetched(
     livekit: _FakeLiveKit, manager: SessionManager
 ) -> None:
-    manager.calibration_store.patch({"attention": {"send_gaze_target": True}})
-
     async def run() -> None:
         async with _robot_and_brain(manager) as (robot, brain, _cameras):
             livekit.camera.show(RED, size=(640, 480))
@@ -355,7 +353,7 @@ def test_robot_gets_positions_and_brain_gets_answers_for_frames_v3_fetched(
     asyncio.run(run())
 
 
-def test_positions_stay_home_until_switched_on_and_never_go_to_the_brain(
+def test_robot_and_brain_get_the_positions_of_every_frame_unless_switched_off(
     livekit: _FakeLiveKit, manager: SessionManager
 ) -> None:
     def coordinates_in(value: Any) -> set[str]:
@@ -385,29 +383,63 @@ def test_positions_stay_home_until_switched_on_and_never_go_to_the_brain(
                 await show(3)
                 return await _received_until(brain, "vision_feedback", source="asr")
 
+            def positions(messages: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+                return {m["frame_id"]: m for m in messages if m["type"] == "gaze_target" and "source" not in m}
+
+            await show(2)
+            to_brain = await use_the_brain_channel() + _received_so_far(brain)
+            to_robot = _received_so_far(robot)
+            for_brain, for_robot = positions(to_brain), positions(to_robot)
+            assert len(for_brain) >= 3 and for_brain == {i: for_robot[i] for i in for_brain}
+            newest = for_brain[max(for_brain)]
+            target = newest["gaze_target"]
+            assert target["face_box"] and (target["frame_width"], target["frame_height"]) == (640, 480)
+            assert target["people"][0]["person_id"] == target["target_person_id"]
+            assert newest["compat_v2"]["vision_people"]["people"][0]["face_bbox"] == target["face_box"]
+            for messages in (to_brain, to_robot):  # a change of whom to follow does not wait for a frame
+                assert any(m["type"] == "gaze_target" and m.get("source") == "directive" for m in messages)
+            assert all(m["type"] == "gaze_target" for m in to_brain if coordinates_in(m))
+
+            manager.calibration_store.patch({"attention": {"send_gaze_target": False}})  # without a restart
             to_brain = await use_the_brain_channel()
-            to_robot = await _received_until(robot, "vision_feedback") + _received_so_far(robot)
-            assert {m["type"] for m in to_robot} == {"vision_feedback"}
-            assert not any(coordinates_in(m) for m in to_robot)
-
-            manager.calibration_store.patch({"attention": {"send_gaze_target": True}})  # without a restart
-            to_brain += await use_the_brain_channel()
-            sent = [m for m in _received_so_far(robot) if m["type"] == "gaze_target"]
-            assert len(sent) >= 3 and all(m["gaze_target"]["face_box"] for m in sent)
-            assert any(m.get("source") == "directive" for m in sent)
-
-            manager.calibration_store.patch({"attention": {"send_gaze_target": False}})
             await show(3)
-            assert "gaze_target" not in {m["type"] for m in _received_so_far(robot)}
-
-            assert {m["type"] for m in to_brain} >= {"gaze_summary", "vision_feedback", "session_state", "directive_result"}
-            assert not any(coordinates_in(m) for m in to_brain)
+            to_brain += _received_so_far(brain)
+            assert {m["type"] for m in to_brain} == {"gaze_summary", "vision_feedback", "session_state", "directive_result"}
+            assert not any(coordinates_in(m) for m in to_brain + _received_so_far(robot))
             assert any(m["type"] == "gaze_summary" and m["gaze_target"]["target_person_id"] for m in to_brain)
 
     asyncio.run(run())
 
 
+def test_brain_can_have_a_face_remembered_and_forgotten(livekit: _FakeLiveKit, manager: SessionManager) -> None:
+    async def run() -> None:
+        async with _robot_and_brain(manager) as (_robot, brain, _cameras):
+
+            async def directive(action: str, **fields: Any) -> dict[str, Any]:
+                payload = {"request_id": action, "action": action, **fields}
+                await brain.client_send_json({"type": "directive", "payload": payload})
+                while True:
+                    livekit.camera.show(RED, size=(640, 480))
+                    await asyncio.sleep(0.03)
+                    for message in _received_so_far(brain):
+                        if message["type"] == "directive_result":
+                            return message["result"]
+
+            livekit.camera.show(RED, size=(640, 480))
+            await _receive(brain, "gaze_summary")
+            remembered = await directive("remember_face", target_name="小明")
+            assert (remembered["ok"], remembered["name"]) == (True, "小明")
+            livekit.camera.show(RED, size=(640, 480))
+            assert (await _receive(brain, "gaze_summary"))["people"][0]["name"] == "小明"
+            assert [person["name"] for person in (await directive("list_faces"))["people"]] == ["小明"]
+            assert (await directive("forget_face", target_name="小明"))["ok"] is True
+
+    asyncio.run(run())
+
+
 def test_robot_that_pushes_its_frames_gets_descriptions_but_no_positions_while_off(manager: SessionManager) -> None:
+    manager.calibration_store.patch({"attention": {"send_gaze_target": False}})
+
     async def run() -> None:
         rid = "pushes-its-own-frames"
         session = manager.get_or_create(rid)

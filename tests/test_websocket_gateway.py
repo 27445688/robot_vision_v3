@@ -23,7 +23,6 @@ from edge_sender.ws_client import (
     pack_stereo_packet_to_ws_binary,
 )
 from vision_v3.config import (
-    AttentionThresholds,
     GalleryConfig,
     HostCalibrationConfig,
     IdentityThresholds,
@@ -99,11 +98,10 @@ def _make_test_app(tmp_path: Path, *, async_semantic: bool = True):
             "stereo_depth": StereoDepthPoolConfig(target_hz=4.0, async_stereo=True),
         },
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=async_semantic),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     cal = LiveCalibrationStore(
         HostCalibrationConfig(
-            attention=AttentionThresholds(send_gaze_target=True),
             identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
         )
     )
@@ -147,7 +145,7 @@ def test_ws_bidirectional_binary_telemetry_asr_directive_and_async_push(tmp_path
     assert "/ws/v3/robot/{robot_id}" in ws_paths
 
     face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
-    mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
+    mgr.faces.remember_photos("default", "王小明", [face_img, face_img])
 
     left = np.full((240, 320, 3), 120, dtype=np.uint8)
     right = np.full((240, 320, 3), 120, dtype=np.uint8)
@@ -480,7 +478,7 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
     monkeypatch.delenv("VISION_V3_API_TOKEN", raising=False)
     _app, mgr = _make_test_app(tmp_path, async_semantic=True)
     face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
-    mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
+    mgr.faces.remember_photos("default", "王小明", [face_img, face_img])
     left = np.full((240, 320, 3), 120, dtype=np.uint8)
     right = np.full((240, 320, 3), 120, dtype=np.uint8)
 
@@ -506,12 +504,12 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
                 vad_active=True,
             )
             await ws_robot.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt))
-            r_msgs = [await ws_robot.client_recv_json(), await ws_robot.client_recv_json()]
-            assert {m["type"] for m in r_msgs} == {"gaze_target", "vision_feedback"}
+            r_by_type = {m["type"]: m for m in [await ws_robot.client_recv_json() for _ in range(2)]}
+            assert set(r_by_type) == {"gaze_target", "vision_feedback"}
 
-            b_msgs = [await ws_brain.client_recv_json(), await ws_brain.client_recv_json()]
-            b_by_type = {m["type"]: m for m in b_msgs}
-            assert set(b_by_type) == {"gaze_summary", "vision_feedback"}
+            b_by_type = {m["type"]: m for m in [await ws_brain.client_recv_json() for _ in range(3)]}
+            assert set(b_by_type) == {"gaze_target", "gaze_summary", "vision_feedback"}
+            assert b_by_type["gaze_target"]["gaze_target"] == r_by_type["gaze_target"]["gaze_target"]
             assert b_by_type["gaze_summary"]["gaze_target"]["target_name"] == "王小明"
             assert b_by_type["gaze_summary"]["people_count"] == 1
             assert b_by_type["vision_feedback"]["source"] == "async_frame"
@@ -549,9 +547,8 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
                     },
                 }
             )
-            b_dir_msgs = [await ws_brain.client_recv_json(), await ws_brain.client_recv_json()]
-            b_dir_types = {m["type"]: m for m in b_dir_msgs}
-            assert set(b_dir_types) == {"gaze_summary", "directive_result"}
+            b_dir_types = {m["type"]: m for m in [await ws_brain.client_recv_json() for _ in range(3)]}
+            assert set(b_dir_types) == {"gaze_target", "gaze_summary", "directive_result"}
             assert b_dir_types["directive_result"]["result"]["ok"] is True
             assert b_dir_types["gaze_summary"]["gaze_target"]["mode"] == "directive"
 
@@ -594,18 +591,17 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
         service=ServiceConfig(clock_log_path=None),
         gpu_pool={"stereo_depth": StereoDepthPoolConfig(target_hz=4.0, async_stereo=True)},
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     cal = LiveCalibrationStore(
         HostCalibrationConfig(
-            attention=AttentionThresholds(send_gaze_target=True),
             identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
         )
     )
     sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=80.0))
     mgr = SessionManager(srv, calibration_store=cal, semantic_service=sem)
     face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
-    mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
+    mgr.faces.remember_photos("default", "王小明", [face_img, face_img])
     left = np.full((240, 320, 3), 120, dtype=np.uint8)
     right = np.full((240, 320, 3), 120, dtype=np.uint8)
 
@@ -640,7 +636,7 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
             )
             await ws_robot.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt))
             assert (await ws_robot.client_recv_json())["type"] == "gaze_target"
-            assert (await ws_brain.client_recv_json())["type"] == "gaze_summary"
+            assert [(await ws_brain.client_recv_json())["type"] for _ in range(2)] == ["gaze_target", "gaze_summary"]
             # Wait for 80ms async_frame VLM to push to healthy Brain while slow Brain times out cleanly (< 0.35s)
             t_fb0 = time.perf_counter()
             b_fb = await ws_brain.client_recv_json(timeout_s=1.0)
@@ -670,8 +666,8 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
             assert "directive_result" in r_types
             assert r_types["directive_result"]["result"]["request_id"] == "rob_ask_1"
 
-            # Drain Brain messages from above (look_at gaze_summary + directive_result + robot's ask_vision broadcast)
-            for _ in range(3):
+            # Drain Brain messages from above (look_at gaze_target + gaze_summary + directive_result + robot's ask_vision)
+            for _ in range(4):
                 await ws_brain.client_recv_json(timeout_s=1.0)
 
             # 2. Brain sends its OWN ask_vision -> Brain gets directive_result ONCE (no duplicate vision_feedback),

@@ -13,7 +13,6 @@ import numpy as np
 from brain_sdk import BrainVisionWsClient
 from edge_sender.stereo_sxs import build_stereo_packet
 from vision_v3.config import (
-    AttentionThresholds,
     GalleryConfig,
     HostCalibrationConfig,
     IdentityThresholds,
@@ -73,11 +72,10 @@ def _make_test_app(tmp_path: Path, *, async_semantic: bool = True):
         service=ServiceConfig(clock_log_path=None),
         gpu_pool={"stereo_depth": StereoDepthPoolConfig(target_hz=4.0, async_stereo=True)},
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=async_semantic),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     cal = LiveCalibrationStore(
         HostCalibrationConfig(
-            attention=AttentionThresholds(send_gaze_target=True),
             identity=IdentityThresholds(face_min_votes=1, face_vote_window=2),
         )
     )
@@ -144,7 +142,7 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
     monkeypatch.setenv("VISION_V3_API_TOKEN", "brain-sdk-secret")
     _app, mgr = _make_test_app(tmp_path, async_semantic=True)
     face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
-    mgr.gallery_manager.register(tenant_id="default", face_id="u1", name="王小明", crops_bgr=[face_img, face_img])
+    mgr.faces.remember_photos("default", "王小明", [face_img, face_img])
     left = np.full((240, 320, 3), 120, dtype=np.uint8)
     right = np.full((240, 320, 3), 120, dtype=np.uint8)
 
@@ -167,6 +165,7 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
     async def _run() -> None:
         feedbacks: list[dict[str, Any]] = []
         summaries: list[dict[str, Any]] = []
+        positions: list[dict[str, Any]] = []
         states: list[dict[str, Any]] = []
 
         # Connect a Robot WS to feed a live frame into robot_sdk
@@ -183,6 +182,7 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
             reconnect_max_s=0.1,
             on_feedback=feedbacks.append,
             on_gaze_summary=summaries.append,
+            on_positions=positions.append,
             on_session_state=states.append,
             connector=_fake_connector,
         )
@@ -213,6 +213,7 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
                 assert brain.stats.gaze_summary_received >= 1
                 assert brain.stats.feedback_received >= 1
                 assert len(summaries) >= 1 and len(feedbacks) >= 1
+                assert positions[0]["gaze_target"]["people"][0]["body_box"] is not None
 
                 # Strongly-typed directives with awaitable response futures
                 look_res = await brain.look_at(target_name="王小明", wait_timeout_s=2.0)
@@ -228,6 +229,13 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
 
                 st_res = await brain.request_state(wait_timeout_s=2.0)
                 assert st_res is not None and st_res["state"]["frames_processed"] == 1
+
+                known = await brain.remember_face("小强")
+                assert known is not None and known["result"]["error"] == "already_known"
+                people = await brain.list_faces()
+                assert people is not None and [p["name"] for p in people["result"]["people"]] == ["王小明"]
+                forgotten = await brain.forget_face("王小明")
+                assert forgotten is not None and forgotten["result"]["ok"] is True
 
                 utt_id = await brain.send_asr("你看看我手里这个杯子好看吗", ts_ms=2150)
                 assert utt_id.startswith("utt_")

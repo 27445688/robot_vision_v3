@@ -208,7 +208,7 @@ def _make_manager(tmp_path: Path, vlm: FakeVlmClient, det: FakeDetPoseBackend | 
     srv = ServerConfig(
         service=ServiceConfig(clock_log_path=None),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     pool = SharedGpuInferencePool(srv.gpu_pool, det_pose_backend=det)
     return SessionManager(srv, gpu_pool=pool, semantic_service=UnifiedSemanticService(srv.semantic_vlm, client=vlm))

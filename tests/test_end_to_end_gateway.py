@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
+from fastapi import HTTPException
 from PIL import Image
 
 from benchmarks.bench_concurrency import run_benchmark
@@ -25,7 +27,7 @@ from vision_v3.config import (
     load_server_config,
 )
 from vision_v3.contracts.messages import AsrEvent, EmbeddedTelemetry, StereoFrameMeta, VisionDirective
-from vision_v3.gateway.http_api import FaceRegisterRequest, FrameIngestRequest, create_app
+from vision_v3.gateway.http_api import FrameIngestRequest, RememberFaceRequest, create_app
 from vision_v3.session.manager import SessionManager
 
 
@@ -60,12 +62,14 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
     srv = ServerConfig(
         service=ServiceConfig(clock_log_path=None),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     mgr = SessionManager(srv, calibration_store=LiveCalibrationStore())
     app = create_app(mgr)
     try:
-        reg_ep = _route_endpoint(app, "/api/v3/gallery/register", "POST")
+        remember_ep = _route_endpoint(app, "/api/v3/faces/{tenant_id}", "POST")
+        people_ep = _route_endpoint(app, "/api/v3/faces/{tenant_id}", "GET")
+        forget_ep = _route_endpoint(app, "/api/v3/faces/{tenant_id}/{name}", "DELETE")
         tel_ep = _route_endpoint(app, "/api/v3/embedded/telemetry", "POST")
         frm_ep = _route_endpoint(app, "/api/v3/embedded/frame", "POST")
         asr_ep = _route_endpoint(app, "/api/v3/brain/asr", "POST")
@@ -75,23 +79,17 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         health_vlm_ep = _route_endpoint(app, "/api/v3/health/vlm", "GET")
 
         # 1. Hot-reload calibration threshold without rebuilding GPU engines
-        cal_resp = cal_ep(
-            {"identity": {"face_min_votes": 1, "face_vote_window": 2}, "attention": {"send_gaze_target": True}}
-        )
+        cal_resp = cal_ep({"identity": {"face_min_votes": 1, "face_vote_window": 2}})
         assert cal_resp["version"] == 2
         assert cal_resp["calibration"]["identity"]["face_min_votes"] == 1
 
-        # 2. Register face into default tenant
+        # 2. Remember a face from photos
         face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
-        reg_resp = reg_ep(
-            FaceRegisterRequest(
-                tenant_id="default",
-                face_id="user_01",
-                name="王小明",
-                crops_jpeg_b64=[_jpeg_b64(face_img), _jpeg_b64(face_img)],
-            )
-        )
-        assert reg_resp["ok"] is True
+        photos = RememberFaceRequest(name="王小明", photos_jpeg_b64=[_jpeg_b64(face_img), _jpeg_b64(face_img)])
+        assert remember_ep("default", photos) == {"ok": True, "name": "王小明", "views": 2}
+        assert [person["name"] for person in people_ep("default")["people"]] == ["王小明"]
+        with pytest.raises(HTTPException, match="400"):
+            remember_ep("default", RememberFaceRequest(name="【1】", photos_jpeg_b64=[_jpeg_b64(face_img)]))
 
         # 3. Embedded sends DOA telemetry + SxS stereo frame
         tel_ep(
@@ -156,6 +154,10 @@ def test_end_to_end_gateway_flow_with_hot_calibration_and_gallery(tmp_path: Path
         cal_ep({"attention": {"send_gaze_target": False}})
         frame_resp = asyncio.run(frm_ep(frame))
         assert frame_resp["gaze_target"] is None and "vision_people" not in frame_resp["compat_v2"]
+
+        assert forget_ep("default", "王小明")["ok"] is True and people_ep("default")["people"] == []
+        with pytest.raises(HTTPException, match="404"):
+            forget_ep("default", "王小明")
 
         # 7. Health, VLM readiness probe & 6-stage clock metrics populated
         health = health_ep()

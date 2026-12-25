@@ -6,7 +6,6 @@ V3 从零搭建，复用或借鉴了以下 3 个来源。项目约定不引入 A
 
 | 来源项目 | 复用 / 借鉴的具体资产 | 在 V3 中的落盘位置 | 升级 / 改造点 |
 | :--- | :--- | :--- | :--- |
-| **本项目 v2 (`standalone_vision` `v2-rebuild`)** | 增量人脸特征缓存 + 识别权重签名自动失效 + 暂存区原子注册 + 墓碑删除 + WAL 状态库 | [vision_v3/gallery/library.py](../vision_v3/gallery/library.py)<br>[vision_v3/gallery/operation_store.py](../vision_v3/gallery/operation_store.py)<br>[vision_v3/gallery/manager.py](../vision_v3/gallery/manager.py) | 按 `tenant_id` 分目录存放和检索，内存矩阵点积比对，与单机主循环解耦。访问权限没有按租户隔离：持有全局令牌即可访问所有租户。 |
 | **本项目 v2** | 1 对 1 歧义拒绝人脸/人体融合 + 背身身份保持 + 同帧姓名唯一性 | [vision_v3/perception/fusion.py](../vision_v3/perception/fusion.py) | 叠加 **OSNet 全身外观 ReID 向量库**，用于遮挡或离开重入后找回身份。人脸证据始终优先：看得清的脸否定某个姓名后，外观不能再把它加回来。 |
 | **本项目 v2** | 编号框 Set-of-Mark (`[P1]`) + 本地姓名绑定（名字不出可信边界） | [vision_v3/semantic/marks.py](../vision_v3/semantic/marks.py) | 优先标注距离近的人（双目为深度，单目为估计值），一次全图请求同时带上 ASR 上下文。 |
 | **本项目 v2** | `visualllm v2` 1100 字节 `facts` 校验与自动裁剪 + `vision.people` / `face` / `gesture` 报文 | [vision_v3/compat/v2_adapter.py](../vision_v3/compat/v2_adapter.py) | 放在最外层做薄适配，让现有大脑（AnnieHarbor）和嵌入式可以继续使用 v2 报文。 |

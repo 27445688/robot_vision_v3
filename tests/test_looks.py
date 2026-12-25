@@ -91,7 +91,7 @@ class _Robot:
             service=ServiceConfig(clock_log_path=None),
             gpu_pool=GpuPoolConfig(stereo_depth=StereoDepthPoolConfig(backend="disabled")),
             semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True, **vlm_config),
-            gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+            gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
         )
         self.manager = SessionManager(
             config,

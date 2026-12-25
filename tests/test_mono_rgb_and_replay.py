@@ -507,7 +507,7 @@ def test_p0_p2_mono_profile_distance_lip_gate_and_unidentified_face_reid_throttl
         service=ServiceConfig(clock_log_path=None),
         gpu_pool=GpuPoolConfig(face_reid=FaceReIDPoolConfig(identified_refresh_ms=1000, unidentified_refresh_ms=250)),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     mgr = SessionManager(srv, calibration_store=LiveCalibrationStore())
     try:

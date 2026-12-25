@@ -503,7 +503,7 @@ async def run_video_replay(
         srv = srv.model_copy(
             update={
                 "service": srv.service.model_copy(update={"clock_log_path": None}),
-                "gallery": GalleryConfig(root=str(Path(tmp) / "gal"), state_root=str(Path(tmp) / "state")),
+                "gallery": GalleryConfig(path=str(Path(tmp) / "faces.sqlite3")),
                 "semantic_vlm": srv.semantic_vlm.model_copy(
                     update={"async_frame_semantic": False if sync_semantic else srv.semantic_vlm.async_frame_semantic}
                 ),
@@ -521,17 +521,12 @@ async def run_video_replay(
             await asyncio.to_thread(mgr.gpu_pool.warmup)
 
             registered_info: list[dict[str, Any]] = []
-            for idx, (name, face_path) in enumerate(reg_pairs, start=1):
+            for name, face_path in reg_pairs:
                 face_bgr = cv2.imread(str(face_path))
                 if face_bgr is None:
                     raise RuntimeError(f"Could not read registration image: {face_path}")
-                res = mgr.gallery_manager.register(
-                    tenant_id=reg.profile_for(robot_id).tenant_id,
-                    face_id=f"replay_u{idx:02d}",
-                    name=name,
-                    crops_bgr=[face_bgr],
-                )
-                registered_info.append(res)
+                tenant_id = reg.profile_for(robot_id).tenant_id
+                registered_info.append(mgr.faces.remember_photos(tenant_id, name, [face_bgr]))
 
             sess = mgr.get_or_create(robot_id)
             gpu_mon.start()

@@ -13,7 +13,7 @@ from vision_v3.config import (
     ServerConfig,
 )
 from vision_v3.core.clock import ClockRecorder
-from vision_v3.gallery.manager import MultiTenantGalleryManager
+from vision_v3.gallery import FaceLibrary
 from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.semantic.service import UnifiedSemanticService
 from vision_v3.session.robot_session import RobotSession
@@ -30,7 +30,6 @@ class SessionManager:
         robot_registry: RobotRegistryConfig | None = None,
         gpu_pool: SharedGpuInferencePool | None = None,
         semantic_service: UnifiedSemanticService | None = None,
-        gallery_manager: MultiTenantGalleryManager | None = None,
         clock_recorder: ClockRecorder | None = None,
     ) -> None:
         self.server_config = server_config or ServerConfig()
@@ -38,10 +37,10 @@ class SessionManager:
         self.robot_registry = robot_registry or RobotRegistryConfig()
         self.gpu_pool = gpu_pool or SharedGpuInferencePool(self.server_config.gpu_pool)
         self.semantic_service = semantic_service or UnifiedSemanticService(self.server_config.semantic_vlm)
-        self.gallery_manager = gallery_manager or MultiTenantGalleryManager(
-            self.server_config.gallery,
-            embed_fn=self.gpu_pool.face_reid_backend.embed_crop,
-            weights_signature=self.gpu_pool.face_reid_backend.weights_signature(),
+        self.faces = FaceLibrary(
+            self.server_config.gallery.path,
+            model=self.gpu_pool.config.face_reid.recognition_model,
+            embed=self.gpu_pool.face_reid_backend.embed_crop,
         )
         self.clock_recorder = clock_recorder or ClockRecorder(self.server_config.service.clock_log_path)
         self.compat_adapter = (
@@ -72,7 +71,7 @@ class SessionManager:
                 profile,
                 gpu_pool=self.gpu_pool,
                 semantic_service=self.semantic_service,
-                gallery_manager=self.gallery_manager,
+                faces=self.faces,
                 calibration_store=self.calibration_store,
                 clock_recorder=self.clock_recorder,
                 compat_adapter=self.compat_adapter,
@@ -117,7 +116,6 @@ class SessionManager:
                 sess.cancel_background_tasks()
             self._sessions.clear()
         self.gpu_pool.close()
-        self.gallery_manager.close()
 
     async def aclose(self) -> None:
         """Async teardown closing pooled VLM HTTP clients before sync resource cleanup."""

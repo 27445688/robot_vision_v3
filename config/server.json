@@ -53,14 +53,7 @@
     "fallback_api_key_env": "DASHSCOPE_API_KEY"
   },
   "gallery": {
-    "root": "data/galleries",
-    "state_root": "runtime_state/galleries",
-    "default_tenant": "default",
-    "embedding_model": "arcface_r100",
-    "registration_samples": 12,
-    "registration_timeout_ms": 120000,
-    "registration_idle_timeout_ms": 30000,
-    "registration_index_timeout_ms": 60000
+    "path": "data/faces.sqlite3"
   },
   "compat_v2": {
     "enabled": true,

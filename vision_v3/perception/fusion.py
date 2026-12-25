@@ -111,6 +111,27 @@ class PersonFaceReIDFusion:
         mem = self._tracks.get(person_id)
         return mem is not None and mem.face_conflicts > 0
 
+    def name_person(self, person_id: str, name: str, now_ms: int, thresholds: IdentityThresholds) -> None:
+        """Their face has just been remembered: they are ``name`` from the next frame on."""
+        mem = self._tracks.get(person_id)
+        if mem is None:
+            return
+        mem.vote_history.extend([name] * thresholds.face_min_votes)
+        mem.name, mem.identity_confidence, mem.name_confirmed_ms = name, 1.0, now_ms
+        mem.name_from_face = mem.face_judged = True
+        mem.face_resembles, mem.face_conflicts = name, 0
+
+    def _drop_forgotten(self, is_known: Callable[[str], bool]) -> None:
+        """A forgotten name is gone at once, also for somebody who is turned away right now."""
+        for mem in self._tracks.values():
+            if any(name is not None and not is_known(name) for name in (mem.name, *mem.vote_history)):
+                mem.vote_history.clear()
+                mem.name = mem.identity_confidence = mem.face_resembles = None
+                mem.name_from_face = False
+                mem.face_conflicts = 0
+        for name in [name for name in self._reid_name_bank if not is_known(name)]:
+            del self._reid_name_bank[name]
+
     def _assign_body_ids(self, people: list[Person3D], now_ms: int) -> None:
         """Assign unique per-frame person IDs via explicit tracker IDs or 2-stage velocity-predicted IoU."""
         used_pids: set[str] = set()
@@ -251,9 +272,12 @@ class PersonFaceReIDFusion:
         now_ms: int,
         thresholds: IdentityThresholds,
         matcher: Callable[[np.ndarray], tuple[str | None, float, float]] | None = None,
+        is_known: Callable[[str], bool] | None = None,
         face_reid_skipped: bool = False,
     ) -> list[Person3D]:
         """Match faces to bodies 1-to-1, run gallery voting, and apply ReID/turn-away hold."""
+        if is_known is not None:
+            self._drop_forgotten(is_known)
         # 1. Normalize person_ids 1-to-1 (preventing multi-person ID collisions) and update memory
         self._assign_body_ids(people, now_ms)
         for person in people:

@@ -83,8 +83,7 @@ def test_shared_gpu_pool_runs_detpose_and_stereo_in_parallel_threads() -> None:
 
 def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcomer(tmp_path) -> None:
     from vision_v3.config import (
-        AttentionThresholds,
-        FaceReIDPoolConfig,
+            FaceReIDPoolConfig,
         GalleryConfig,
         HostCalibrationConfig,
         IdentityThresholds,
@@ -114,11 +113,10 @@ def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcom
         service=ServiceConfig(clock_log_path=None),
         gpu_pool=GpuPoolConfig(face_reid=FaceReIDPoolConfig(identified_refresh_ms=1000)),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     cal = LiveCalibrationStore(
         HostCalibrationConfig(
-            attention=AttentionThresholds(send_gaze_target=True),
             identity=IdentityThresholds(face_min_votes=2, face_vote_window=3),
         )
     )
@@ -126,9 +124,7 @@ def test_face_reid_gating_skips_identified_tracks_and_wakes_on_refresh_or_newcom
     mgr = SessionManager(srv, calibration_store=cal, gpu_pool=pool)
     try:
         face_img = np.full((80, 80, 3), 120, dtype=np.uint8)
-        mgr.gallery_manager.register(
-            tenant_id="default", face_id="u1", name="张三", crops_bgr=[face_img, face_img]
-        )
+        mgr.faces.remember_photos("default", "张三", [face_img, face_img])
 
         img = np.full((240, 320, 3), 120, dtype=np.uint8)
 
@@ -192,7 +188,7 @@ def test_async_stereo_and_frame_semantic_decoupling_never_blocks_fast_loop(tmp_p
             stereo_depth=StereoDepthPoolConfig(target_hz=4.0, async_stereo=True),
         ),
         semantic_vlm=SemanticVlmConfig(provider="fake", async_frame_semantic=True),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     slow_sem = UnifiedSemanticService(srv.semantic_vlm, client=FakeVlmClient(simulated_ms=65.0))
     mgr = SessionManager(srv, calibration_store=LiveCalibrationStore(), semantic_service=slow_sem)
@@ -257,7 +253,7 @@ def test_stereo_fx_follows_the_received_eye_resolution(tmp_path) -> None:
         service=ServiceConfig(clock_log_path=None),
         gpu_pool=GpuPoolConfig(stereo_depth=StereoDepthPoolConfig(target_hz=4.0, async_stereo=True)),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     pool = SharedGpuInferencePool(srv.gpu_pool, stereo_backend=SpyStereoBackend())
     mgr = SessionManager(srv, gpu_pool=pool)

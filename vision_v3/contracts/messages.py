@@ -81,13 +81,15 @@ class AsrEvent(WireModel):
 
 
 class VisionDirective(WireModel):
-    """Explicit intent-level directive from Brain (look_at / release / ask_vision)."""
+    """What the brain asks V3 to do: whom to follow, what to look at, whose face to remember or forget."""
 
     type: Literal["vision.directive"] = "vision.directive"
     robot_id: str = Field(..., min_length=1)
     request_id: str = Field(..., min_length=1)
-    action: Literal["look_at", "release_gaze", "ask_vision", "cancel_directive"]
-    target_name: str | None = None
+    action: Literal[
+        "look_at", "release_gaze", "ask_vision", "cancel_directive", "remember_face", "forget_face", "list_faces"
+    ]
+    target_name: str | None = None  # whom to follow or forget, or what to call the face to be remembered
     target_person_id: str | None = None
     question: str | None = None
     fresh_frame: bool = False  # ask_vision: only use a frame captured after this request (head just turned)

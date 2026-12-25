@@ -142,13 +142,12 @@ def test_facial_cue_shift_wakes_qwen3_vl_for_per_person_emotion_feedback(tmp_pat
     srv = ServerConfig(
         service=ServiceConfig(clock_log_path=None),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
-        gallery=GalleryConfig(root=str(tmp_path / "gal"), state_root=str(tmp_path / "state")),
+        gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
     pool = SharedGpuInferencePool(srv.gpu_pool, det_pose_backend=FakeDetPoseBackend(scene_provider=dynamic_scene))
     fake_vlm = FakeVlmClient()
     sem = UnifiedSemanticService(srv.semantic_vlm, client=fake_vlm)
     mgr = SessionManager(srv, gpu_pool=pool, semantic_service=sem)
-    mgr.calibration_store.patch({"attention": {"send_gaze_target": True}})
     try:
         sess = mgr.get_or_create("robot_a")
         img = np.full((240, 320, 3), 120, dtype=np.uint8)

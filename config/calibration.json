@@ -50,7 +50,7 @@
     "crowd_iou": 0.3
   },
   "attention": {
-    "send_gaze_target": false,
+    "send_gaze_target": true,
     "doa_cone_deg": 22.0,
     "doa_fresh_ms": 1500,
     "speaker_post_dwell_ms": 3000,
