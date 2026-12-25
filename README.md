@@ -170,6 +170,13 @@ V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也�
 - 同一租户的机器人共用一份，不同租户互相看不到。租户在机器人登记表的 `tenant_id` 里设置，默认都是 `default`。
 - 旧版的 `data/galleries/` 和 `runtime_state/galleries/` 不再使用，也不会迁移。里面有照片，请手动删除。
 
+有画面时，可以用大脑 SDK 自检。输出里的 `directive_result` 是记住的结果，`last_gaze_summary` 里应出现这个名字，`last_positions` 是最新一帧的坐标：
+
+```bash
+python -m brain_sdk.ws_client --url ws://127.0.0.1:8780 --robot annie-a --remember 小明
+python -m brain_sdk.ws_client --url ws://127.0.0.1:8780 --robot annie-a --forget 小明
+```
+
 ### 相机标定
 
 默认内参是 1280×720、`fx=fy=960`，只是典型值。请在机器人登记表（格式见 `config/robots.example.json`）里填写实测的 `fx / fy / cx / cy`，以及标定时单目的宽高 `eye_width / eye_height`，双目还要填 `baseline_m`。实际画面分辨率不同时，内参会按长边比例自动缩放。前提是相机在两种分辨率下视角相同；如果低分辨率模式是裁切出来的，需要单独标定。

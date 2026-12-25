@@ -55,6 +55,7 @@ class BrainStreamStats:
     ping_rtt_ms: float | None = None
     last_feedback: dict[str, Any] | None = None
     last_gaze_summary: dict[str, Any] | None = None
+    last_positions: dict[str, Any] | None = None
     last_session_state: dict[str, Any] | None = None
 
 
@@ -200,6 +201,7 @@ class BrainVisionWsClient:
             await self._dispatch_cb(self._on_gaze_summary, msg)
         elif mtype == "gaze_target":
             self.stats.positions_received += 1
+            self.stats.last_positions = msg.get("gaze_target")
             await self._dispatch_cb(self._on_positions, msg)
         elif mtype == "vision_feedback":
             self.stats.feedback_received += 1
@@ -503,6 +505,10 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             dir_resp = await brain.look_at(target_name=args.look_at, wait_timeout_s=5.0)
         if args.ask:
             dir_resp = await brain.ask_vision(args.ask, wait_timeout_s=10.0)
+        if args.remember:
+            dir_resp = await brain.remember_face(args.remember)
+        if args.forget:
+            dir_resp = await brain.forget_face(args.forget)
         if args.asr:
             await brain.send_asr(args.asr)
         if args.listen_s > 0:
@@ -513,9 +519,11 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "ping_rtt_ms": ping_ms,
             "feedback_received": brain.stats.feedback_received,
             "gaze_summary_received": brain.stats.gaze_summary_received,
+            "positions_received": brain.stats.positions_received,
             "directive_result": dir_resp,
             "last_feedback": brain.stats.last_feedback,
             "last_gaze_summary": brain.stats.last_gaze_summary,
+            "last_positions": brain.stats.last_positions,
             "errors": list(brain.stats.errors),
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -531,6 +539,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--asr", default="", help="Optional ASR utterance text to send")
     p.add_argument("--ask", default="", help="Optional ask_vision directive question")
     p.add_argument("--look-at", default="", help="Optional target person name for look_at directive")
+    p.add_argument("--remember", default="", help="Name for the face the robot is looking at")
+    p.add_argument("--forget", default="", help="Name of somebody to forget")
     p.add_argument("--listen-s", type=float, default=3.0)
     ns = p.parse_args(argv)
     asyncio.run(_run_cli(ns))
