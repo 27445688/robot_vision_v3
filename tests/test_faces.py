@@ -57,8 +57,15 @@ def _scene(image: np.ndarray) -> DetPoseRawOutput:
 
 
 class _Vlm(FakeVlmClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.go_on = asyncio.Event()
+        self.go_on.set()
+
     async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+        self.calls += 1
         self.last_user_prompt = user_prompt
+        await self.go_on.wait()
         answer = {"semantic_answer": "【1】在看你", "scene_summary": "【1】坐在桌前。", "person_emotions": {}}
         return VlmResponse(text="", structured=answer, model="m", provider="fake", latency_ms=1.0)
 
@@ -88,14 +95,16 @@ class _Robot:
         )
 
     async def remember(self, name: str, *pictures: dict[Box, tuple[int, int, int]], **fields: Any) -> dict[str, Any]:
-        """Ask for it and show the pictures, half a second each and the last one until there is a result."""
+        """Ask for it and show the pictures, half a second each and the last one for as long as V3 is learning."""
         asked = asyncio.create_task(self.do("remember_face", name, **fields))
         await asyncio.sleep(0)
         for people in pictures[:-1]:
             await self.sees(people, 0.5)
         while not asked.done():
-            await self.sees(pictures[-1])
-            await asyncio.sleep(0)
+            enrollment = self.session._enrollment
+            if enrollment is not None and not enrollment.complete.is_set():
+                await self.sees(pictures[-1])
+            await asyncio.sleep(0)  # saving takes its time, on some disks more than on others
         return asked.result()
 
 
@@ -139,7 +148,7 @@ def test_who_looks_into_the_camera_is_remembered_by_all_robots_of_the_tenant(rob
         }
         took_ms = a.now_ms - started_ms
         assert 1800 <= took_ms <= 2200  # views from two seconds, not ten times the same instant
-        assert a.session.state_snapshot()["face_reid_runs"] - looked >= took_ms / 100 - 1  # on every frame
+        assert a.session.state_snapshot()["face_reid_runs"] - looked == took_ms / 100  # on every frame
         assert await a.sees({LEFT: MING}) == {LEFT: "小明"}  # at once
         assert (await a.do("list_faces"))["people"][0]["name"] == "小明"
 
@@ -159,20 +168,25 @@ def test_who_is_forgotten_is_a_stranger_at_once_and_everywhere(robots, tmp_path:
         for robot in (a, x):
             await robot.sees({LEFT: MING}, 0.5)
             assert (await robot.remember("小明", {LEFT: MING}))["ok"] is True
+            await robot.sees({LEFT: MING}, 1.0)
         await b.sees({LEFT: MING}, 1.0)
         assert await b.sees({LEFT: MING}, 2.0, side_on=True) == {LEFT: "小明"}  # turned away, still followed
         file = tmp_path / "deeper" / "faces.sqlite3"
         view = a.session.faces._tenants["default"]["小明"].vectors[0].tobytes()
         kept = file.read_bytes().count(view)
-        seen_before = await _say(a, "你认得我吗")
-        assert "（小明）" in seen_before.semantic_answer and seen_before.people[0].name == "小明"
+        for robot in (a, b):
+            seen_before = await _say(robot, "你认得我吗")
+            assert "（小明）" in seen_before.semantic_answer and seen_before.people[0].name == "小明"
+            assert "小明" in str(robot.session.state_snapshot())
 
         assert await a.do("forget_face", "小明") == {
             "request_id": "q", "action": "forget_face", "ok": True, "name": "小明"
         }
-        asked = await _say(a, "现在还认得我吗")  # answered with a picture from before
-        prompt = a.session.semantic_service.client.last_user_prompt
-        assert "你认得我吗" not in prompt and "小明" not in prompt + asked.model_dump_json()
+        for robot in (a, b):  # also at the other robot, and with a picture from before
+            assert "小明" not in str(robot.session.state_snapshot())
+            asked = await _say(robot, "现在还认得我吗")
+            prompt = robot.session.semantic_service.client.last_user_prompt
+            assert "你认得我吗" not in prompt and "小明" not in prompt + asked.model_dump_json()
         assert await a.sees({LEFT: MING}, 3.0) == {LEFT: None}
         assert await b.sees({LEFT: MING}, side_on=True) == {LEFT: None}
         assert await b.sees({LEFT: MING}, 3.0) == {LEFT: None}
@@ -181,6 +195,27 @@ def test_who_is_forgotten_is_a_stranger_at_once_and_everywhere(robots, tmp_path:
         assert await x.sees({LEFT: MING}, 1.0) == {LEFT: "小明"}
 
         assert (await a.remember("小明明", {LEFT: MING}))["ok"] is True  # and can be remembered again
+
+    asyncio.run(run())
+
+
+def test_who_is_forgotten_during_a_look_is_not_named_by_its_answer(robots) -> None:
+    async def run() -> None:
+        (a,) = robots("a")
+        vlm = a.session.semantic_service.client
+        await a.sees({LEFT: MING}, 0.5)
+        assert (await a.remember("小明", {LEFT: MING}))["ok"] is True
+        await a.sees({LEFT: MING}, 1.0)
+        assert "（小明）" in (await _say(a, "你认得我吗")).semantic_answer
+        vlm.go_on.clear()
+        looks = vlm.calls
+        asked = asyncio.create_task(_say(a, "忘了我吧"))
+        while vlm.calls == looks:
+            await asyncio.sleep(0)
+        assert a.session.faces.forget("default", "小明") is True  # as the HTTP interface does it
+        vlm.go_on.set()
+        assert "小明" not in (await asked).model_dump_json() + vlm.last_user_prompt
+        assert vlm.calls == looks + 2
 
     asyncio.run(run())
 
@@ -231,6 +266,7 @@ def test_says_why_a_face_was_not_remembered(robots, monkeypatch: pytest.MonkeyPa
         monkeypatch.undo()
 
         assert (await a.remember("小明", {LEFT: MING}))["ok"] is True  # nothing is left over from that
+        await a.sees({LEFT: MING})
         assert await a.do("remember_face", "小强") == {
             "request_id": "q", "action": "remember_face", "ok": False, "error": "already_known", "name": "小明"
         }

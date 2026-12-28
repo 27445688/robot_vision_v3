@@ -117,6 +117,7 @@ class RobotSession:
         self._enrollment: learning.Enrollment | None = None  # whose face is being learned right now
         self._last_attention: AttentionDecision | None = None
         self._last_feedback: VisionFeedback | None = None
+        self._times_forgotten = 0  # what the face library said when these were last cleared
         self._pending_async_feedback: tuple[WorldSnapshot, VisionFeedback] | None = None
         self._last_active_mono: float = time.monotonic()
         self._frames_processed: int = 0
@@ -606,9 +607,7 @@ class RobotSession:
         speaker: Person3D | None = None,
         previous: Exchange | None = None,
     ) -> VisionFeedback:
-        for person in view.people:  # the frame may be older than the wish to be forgotten
-            if person.name is not None and not self.faces.knows(self.profile.tenant_id, person.name):
-                person.name, person.identity_state, person.identity_confidence = None, "unknown", None
+        tenant = self.profile.tenant_id
         attention: AttentionDecision = view.attention
         if events is not None:
             attention = replace(attention, events=events)
@@ -618,16 +617,24 @@ class RobotSession:
         if asr is not None:
             span.metadata["utterance_id"] = asr.utterance_id
         with span.measure("semantic_ms"):
-            feedback = await self.semantic_service.analyze(
-                view,
-                attention,
-                trigger=trigger,
-                calibration=self.calibration_store.current,
-                asr=asr,
-                directive=directive,
-                previous=previous,
-                annoyance=self._annoyance,
-            )
+            while True:
+                times_forgotten = self.faces.times_forgotten(tenant)
+                for person in view.people:  # the frame may be older than the wish to be forgotten
+                    if person.name is not None and not self.faces.knows(tenant, person.name):
+                        person.name, person.identity_state, person.identity_confidence = None, "unknown", None
+                feedback = await self.semantic_service.analyze(
+                    view,
+                    attention,
+                    trigger=trigger,
+                    calibration=self.calibration_store.current,
+                    asr=asr,
+                    directive=directive,
+                    previous=previous,
+                    annoyance=self._annoyance,
+                )
+                if self.faces.times_forgotten(tenant) == times_forgotten:
+                    break
+                previous = None  # somebody was forgotten meanwhile, and both answers may name them
         self.clock_recorder.commit(span)
         return feedback
 
@@ -666,6 +673,7 @@ class RobotSession:
         None if a newer question replaced this one before it was answered.
         """
         now_ms = self.clock_ms()
+        self._drop_texts_about_the_forgotten()
         # The same question again means that the head has turned since: the old answer would mislead
         previous = next(
             (
@@ -817,9 +825,15 @@ class RobotSession:
             return await self._remember_face(name, directive.target_person_id)
         if not await asyncio.to_thread(self.faces.forget, tenant, name):
             return {"ok": False, "error": "not_known", "name": name}
-        self._exchanges.clear()  # earlier answers may contain the name
-        self._last_feedback = None
         return {"ok": True, "name": name}
+
+    def _drop_texts_about_the_forgotten(self) -> None:
+        """Somebody was forgotten, maybe at another robot: what was said and seen before may name them."""
+        times_forgotten = self.faces.times_forgotten(self.profile.tenant_id)
+        if times_forgotten != self._times_forgotten:
+            self._times_forgotten = times_forgotten
+            self._exchanges.clear()
+            self._last_feedback = self._last_attention = None
 
     async def _remember_face(self, name: str, person_id: str | None) -> dict[str, Any]:
         """Learn the face of ``person_id``, or of whoever the robot is talking with, from the next frames."""
@@ -879,6 +893,7 @@ class RobotSession:
 
     def state_snapshot(self) -> dict[str, Any]:
         snap = self.frame_ring.latest()
+        self._drop_texts_about_the_forgotten()
         return {
             "robot_id": self.robot_id,
             "tenant_id": self.profile.tenant_id,

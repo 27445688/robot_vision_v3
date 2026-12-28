@@ -358,7 +358,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 | `POST /api/v3/brain/asr`、`/api/v3/brain/directive` | 语音文本、指令，结果在响应中返回 |
 | `GET` / `PATCH /api/v3/calibration` | 查看、热更新阈值 |
 | `GET /api/v3/faces/{tenant_id}` | 列出认识的人 |
-| `POST /api/v3/faces/{tenant_id}` | 用照片记住一个人：`{"name", "photos_jpeg_b64": [...]}`，照片里只能有他一个人。照片不保存；同名的会被替换 |
+| `POST /api/v3/faces/{tenant_id}` | 用照片记住一个人：`{"name", "photos_jpeg_b64": [...]}`，照片里只能有他一个人，最好带上头和肩膀；找不到人脸时返回 400。照片不保存；同名的会被替换 |
 | `DELETE /api/v3/faces/{tenant_id}/{name}` | 忘掉一个人 |
 
 ## 8. 从 v2 迁移

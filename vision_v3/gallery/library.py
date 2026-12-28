@@ -61,6 +61,7 @@ class FaceLibrary:
         self._changing = threading.Lock()
         # Replaced as a whole on every change, so looking faces up needs no lock
         self._tenants: dict[str, dict[str, _Face]] = {}
+        self._times_forgotten: dict[str, int] = {}
         if self._path.exists():
             self._load()
 
@@ -120,7 +121,12 @@ class FaceLibrary:
                 gone = db.execute("DELETE FROM faces WHERE tenant = ? AND name = ?", (tenant, name)).rowcount
             others = {known: face for known, face in self._tenants.get(tenant, {}).items() if known != name}
             self._tenants = {**self._tenants, tenant: others}
+            self._times_forgotten[tenant] = self.times_forgotten(tenant) + 1
         return gone > 0
+
+    def times_forgotten(self, tenant: str) -> int:
+        """Changes when somebody is forgotten, for whoever keeps texts for a while that may name them."""
+        return self._times_forgotten.get(tenant, 0)
 
     def _load(self) -> None:
         with self._database() as db:

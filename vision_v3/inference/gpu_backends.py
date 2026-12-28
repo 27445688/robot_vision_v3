@@ -560,6 +560,13 @@ class GpuFaceReIDBackend:
         assert arcface is not None
         boxes, _scores, kps = self._detect_faces_scrfd(face_bgr)
         if boxes.shape[0] == 0:
+            # The detector misses a face that fills the whole picture, so try again with a margin
+            margin = max(face_bgr.shape[:2]) // 2
+            face_bgr = cv2.copyMakeBorder(
+                face_bgr, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+            )
+            boxes, _scores, kps = self._detect_faces_scrfd(face_bgr)
+        if boxes.shape[0] == 0:
             return None
         largest = int(np.argmax((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])))
         aligned = self._align_face_bgr_112(face_bgr, kps[largest])
