@@ -7,14 +7,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import timedelta
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketDenialResponse
 
+from edge_sender import livekit_camera as pusher
 from edge_sender.ws_client import pack_bgr_frame_to_ws_binary
 from test_websocket_gateway import _InMemoryWebSocket
 from vision_v3.config import (
@@ -27,11 +32,13 @@ from vision_v3.config import (
     ServerConfig,
     ServiceConfig,
     StereoDepthPoolConfig,
+    load_robot_registry,
 )
 from vision_v3.contracts.messages import StereoFrameMeta
 from vision_v3.core.types import StereoFrame
+from vision_v3.gateway.http_api import create_app
 from vision_v3.gateway.ws_protocol import handle_brain_websocket, handle_robot_websocket
-from vision_v3.ingest.livekit_camera import LiveCameras, LiveKitCamera
+from vision_v3.ingest.livekit_camera import LiveCameras, LiveKitCamera, camera_token
 from vision_v3.semantic.service import UnifiedSemanticService
 from vision_v3.semantic.vlm_client import FakeVlmClient, VlmResponse
 from vision_v3.session.manager import SessionManager
@@ -59,7 +66,9 @@ class _FakeLiveKit:
         self.camera = _Track(VIDEO)
         self.subscribed: list[tuple[str, int]] = []
         self.rooms: list[Any] = []
+        self.muted = False
         self.grants: dict[str, Any] = {}
+        self.token: dict[str, Any] = {}
         fake = self
 
         class Room:
@@ -82,9 +91,13 @@ class _FakeLiveKit:
             def publication(self, person: Any, track: _Track) -> Any:
                 def set_subscribed(_wanted: bool) -> None:
                     fake.subscribed.append((person.identity, track.kind))
+                    publication.track = track
                     self.handlers["track_subscribed"](track, None, person)
 
-                return SimpleNamespace(kind=track.kind, set_subscribed=set_subscribed)
+                publication = SimpleNamespace(
+                    kind=track.kind, track=None, muted=fake.muted, set_subscribed=set_subscribed
+                )
+                return publication
 
             async def disconnect(self) -> None:
                 self.closed = True
@@ -107,10 +120,13 @@ class _FakeLiveKit:
             def __init__(self, key: str, secret: str) -> None:
                 assert (key, secret) == ("key", "secret")
 
-            def with_identity(self, _identity: str) -> Any:
+            def with_identity(self, identity: str) -> Any:
+                fake.token["identity"] = identity
                 return self
 
-            with_ttl = with_identity
+            def with_ttl(self, ttl: Any) -> Any:
+                fake.token["ttl"] = ttl
+                return self
 
             def with_grants(self, grants: dict[str, Any]) -> Any:
                 fake.grants = grants
@@ -214,6 +230,103 @@ def test_v3_watches_only_the_configured_camera_and_reconnects(livekit: _FakeLive
     asyncio.run(run())
 
 
+def test_camera_that_is_back_before_v3_gets_subscribed_to(livekit: _FakeLiveKit, manager: SessionManager) -> None:
+    async def run() -> None:
+        cameras = LiveCameras(manager)
+        cameras.start()
+        try:
+            await _until(lambda: cameras.status()["annie-a"]["state"] == "waiting_for_camera")
+            room = livekit.rooms[0]
+            livekit.subscribed.clear()
+            room.handlers["reconnected"]()  # after a short interruption, with the picture still there
+            assert livekit.subscribed == []
+            # LiveKit restarted, and the camera was published while V3 was reconnecting: asking had no effect
+            camera = room.remote_participants["camera-a"]
+            room.handlers["track_unsubscribed"](livekit.camera, None, camera)
+            for publication in camera.track_publications.values():
+                publication.track = None
+            room.handlers["reconnected"]()
+            assert livekit.subscribed == [("camera-a", VIDEO)]
+            livekit.camera.show(RED)
+            await _until(lambda: cameras.status()["annie-a"]["frames"] == 1)
+        finally:
+            await cameras.aclose()
+
+    asyncio.run(run())
+
+
+def test_v3_joins_again_when_the_camera_is_on_but_no_picture_comes(
+    livekit: _FakeLiveKit, manager: SessionManager, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("vision_v3.ingest.livekit_camera.SILENCE_S", 0.2)
+
+    async def run() -> None:
+        cameras = LiveCameras(manager)
+        cameras.start()
+        try:
+            for _ in range(20):  # longer than that, but with pictures
+                livekit.camera.show(RED, size=(64, 48))
+                await asyncio.sleep(0.03)
+            assert len(livekit.rooms) == 1
+            livekit.muted = True  # from the next time on
+            await _until(lambda: len(livekit.rooms) == 2)
+            assert livekit.rooms[0].closed
+            assert "the camera is on, but no picture came for 0.2 s" in caplog.text
+            await asyncio.sleep(0.5)
+            assert len(livekit.rooms) == 2
+        finally:
+            await cameras.aclose()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(run())
+
+
+def test_every_robot_has_a_room_of_its_own_and_a_token_for_nothing_else(
+    livekit: _FakeLiveKit, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from vision_v3.__main__ import main
+
+    registry = load_robot_registry(Path(__file__).parents[1] / "config" / "robots.live.example.json")
+    rooms = {robot: profile.live_camera.room for robot, profile in registry.robots.items()}
+    assert rooms == {"annie-a": "annie-a", "annie-b": "annie-b", "annie-small": "annie-small"}
+
+    assert main(["camera-token", "annie-b", "--robots", "config/robots.live.example.json", "--days", "30"]) == 0
+    assert capsys.readouterr().out == "signed\n"
+    assert livekit.token == {"identity": "camera-a", "ttl": timedelta(days=30)}
+    assert livekit.grants == {
+        "room_join": True,
+        "room": "annie-b",
+        "can_publish": True,
+        "can_publish_data": False,
+        "can_subscribe": False,
+    }
+    with pytest.raises(RuntimeError, match="'anie-b' has no live_camera"):
+        camera_token("anie-b", registry)
+    with pytest.raises(ValueError, match="'annie-b ' is empty or has spaces around it"):
+        RobotRegistryConfig(robots={"annie-b ": RobotProfile()})
+
+
+def test_a_name_that_is_not_registered_is_refused_at_once(manager: SessionManager) -> None:
+    client = TestClient(create_app(manager))
+    for channel in ("brain", "robot"):
+        with pytest.raises(WebSocketDenialResponse) as refused, client.websocket_connect(f"/ws/v3/{channel}/anie-a"):
+            pass
+        assert (refused.value.status_code, refused.value.json()) == (
+            404,
+            {"detail": "robot 'anie-a' is not registered"},
+        )
+    asr = {"robot_id": "anie-a", "utterance_id": "1", "text": "你看我手里是什么"}
+    assert client.post("/api/v3/brain/asr", json=asr).status_code == 404
+    assert client.get("/api/v3/sessions/anie-a").status_code == 404
+    assert manager.list_sessions() == []
+
+    for robot in ("annie-a", "pushes-its-own-frames"):
+        with client.websocket_connect(f"/ws/v3/brain/{robot}") as brain:
+            assert brain.receive_json()["robot_id"] == robot
+    nobody_uses_livekit = RobotRegistryConfig(robots={"robot_a": RobotProfile()})
+    assert nobody_uses_livekit.knows("any-name")  # the robots bring their own pictures
+
+
 def test_camera_frame_rate_is_limited(livekit: _FakeLiveKit) -> None:
     seen: list[float] = []
 
@@ -281,7 +394,7 @@ def test_missing_livekit_settings_stop_the_service_with_a_clear_message(
 
 @contextlib.asynccontextmanager
 async def _robot_and_brain(manager: SessionManager):
-    robot, brain = _InMemoryWebSocket(), _InMemoryWebSocket(query_params={"gaze_summary_hz": "30"})
+    robot, brain = _InMemoryWebSocket(), _InMemoryWebSocket()
     channels = [
         asyncio.create_task(handle_robot_websocket(robot, "annie-a", manager)),  # type: ignore[arg-type]
         asyncio.create_task(handle_brain_websocket(brain, "annie-a", manager)),  # type: ignore[arg-type]
@@ -328,9 +441,7 @@ def test_robot_gets_positions_and_brain_gets_answers_for_frames_v3_fetched(
             assert positions["body_box"] == positions["people"][0]["body_box"] is not None
             assert positions["face_box"] == positions["people"][0]["face_box"] is not None
 
-            summary = await _receive(brain, "gaze_summary")
-            assert summary["people_count"] == 1 and summary["people"][0]["label"] == "中间的人"
-            assert summary["gaze_target"]["target_person_id"] == positions["target_person_id"]
+            assert (await _receive(brain, "gaze_target"))["gaze_target"] == positions
 
             # Two sentences right after each other: the first is told that nothing will come
             for turn, text in (("turn-1", "你看这个好看吗"), ("turn-2", "那这个呢")):
@@ -361,7 +472,7 @@ def test_robot_and_brain_get_the_positions_of_every_frame_unless_switched_off(
             return set().union(*map(coordinates_in, value))
         if not isinstance(value, dict):
             return set()
-        found = {"face_box", "body_box", "bbox", "face_bbox", "frame_width", "frame_height", "frame_size"} & set(value)
+        found = {key for key in ("face_box", "body_box", "bbox", "face_bbox") if value.get(key)}
         return found.union(*map(coordinates_in, value.values()))
 
     async def run() -> None:
@@ -394,7 +505,10 @@ def test_robot_and_brain_get_the_positions_of_every_frame_unless_switched_off(
             newest = for_brain[max(for_brain)]
             target = newest["gaze_target"]
             assert target["face_box"] and (target["frame_width"], target["frame_height"]) == (640, 480)
-            assert target["people"][0]["person_id"] == target["target_person_id"]
+            (person,) = target["people"]
+            assert person["person_id"] == target["target_person_id"]
+            assert (person["label"], person["identity_state"]) == ("中间的人", "unknown")
+            assert person["facing_robot"] is True and person["is_waving"] is False
             assert newest["compat_v2"]["vision_people"]["people"][0]["face_bbox"] == target["face_box"]
             for messages in (to_brain, to_robot):  # a change of whom to follow does not wait for a frame
                 assert any(m["type"] == "gaze_target" and m.get("source") == "directive" for m in messages)
@@ -404,9 +518,12 @@ def test_robot_and_brain_get_the_positions_of_every_frame_unless_switched_off(
             to_brain = await use_the_brain_channel()
             await show(3)
             to_brain += _received_so_far(brain)
-            assert {m["type"] for m in to_brain} == {"gaze_summary", "vision_feedback", "session_state", "directive_result"}
-            assert not any(coordinates_in(m) for m in to_brain + _received_so_far(robot))
-            assert any(m["type"] == "gaze_summary" and m["gaze_target"]["target_person_id"] for m in to_brain)
+            assert not any(coordinates_in(m) for m in to_brain)  # it only knows who is there
+            without = positions(to_brain)
+            assert len(without) >= 3 and all(m["compat_v2"] == {} for m in without.values())
+            nowhere = {"face_box": None, "body_box": None}
+            assert without[max(without)]["gaze_target"]["people"] == [{**person, **nowhere}]
+            assert not any(m["type"] == "gaze_target" for m in _received_so_far(robot))
 
     asyncio.run(run())
 
@@ -426,11 +543,11 @@ def test_brain_can_have_a_face_remembered_and_forgotten(livekit: _FakeLiveKit, m
                             return message["result"]
 
             livekit.camera.show(RED, size=(640, 480))
-            await _receive(brain, "gaze_summary")
+            await _receive(brain, "gaze_target")
             remembered = await directive("remember_face", target_name="小明")
             assert (remembered["ok"], remembered["name"]) == (True, "小明")
             livekit.camera.show(RED, size=(640, 480))
-            assert (await _receive(brain, "gaze_summary"))["people"][0]["name"] == "小明"
+            assert (await _receive(brain, "gaze_target"))["gaze_target"]["people"][0]["name"] == "小明"
             assert [person["name"] for person in (await directive("list_faces"))["people"]] == ["小明"]
             assert (await directive("forget_face", target_name="小明"))["ok"] is True
 
@@ -459,3 +576,71 @@ def test_robot_that_pushes_its_frames_gets_descriptions_but_no_positions_while_o
         await channel
 
     asyncio.run(run())
+
+
+def test_video_file_can_stand_in_for_the_camera_until_another_board_takes_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    video = tmp_path / "room.avi"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 100.0, (320, 240))
+    for level in (40, 220):  # two frames, a dark one and a bright one
+        writer.write(np.full((240, 320, 3), level, np.uint8))
+    writer.release()
+
+    connections: list[Any] = []
+    shown: list[int] = []
+    reasons = {7: "SERVER_SHUTDOWN", 2: "DUPLICATE_IDENTITY"}
+
+    class Room:
+        name = "annie-b"
+
+        def __init__(self) -> None:
+            async def publish_track(_track: Any, options: Any) -> None:
+                assert options == {"source": "camera", "simulcast": False}
+
+            self.local_participant = SimpleNamespace(identity="camera-a", publish_track=publish_track)
+
+        def on(self, event: str, handler: Any) -> None:
+            assert event == "disconnected"
+            self.disconnected = handler
+
+        async def connect(self, url: str, token: str, options: Any) -> None:
+            assert (url, token, options) == ("ws://livekit.test", "signed", {"auto_subscribe": False})
+            connections.append(self)
+
+        async def disconnect(self) -> None:
+            self.closed = True
+
+    class VideoSource:
+        def __init__(self, width: int, height: int) -> None:
+            assert (width, height) == (640, 360)
+
+        def capture_frame(self, frame: tuple[int, int, str, bytes]) -> None:
+            assert frame[:3] == (640, 360, "rgb24") and len(frame[3]) == 640 * 360 * 3
+            shown.append(frame[3][0])
+            if len(shown) == 5:
+                connections[0].disconnected(7)
+            if len(shown) == 8:
+                connections[1].disconnected(2)
+
+    rtc = SimpleNamespace(
+        Room=Room,
+        RoomOptions=dict,
+        VideoSource=VideoSource,
+        VideoFrame=lambda *args: args,
+        VideoBufferType=SimpleNamespace(RGB24="rgb24"),
+        LocalVideoTrack=SimpleNamespace(create_video_track=lambda *_args: None),
+        TrackPublishOptions=dict,
+        TrackSource=SimpleNamespace(SOURCE_CAMERA="camera"),
+        DisconnectReason=SimpleNamespace(Name=reasons.get),
+    )
+    module = SimpleNamespace(rtc=rtc, __spec__=SimpleNamespace(name="livekit"))
+    monkeypatch.setitem(__import__("sys").modules, "livekit", module)
+    monkeypatch.setattr(pusher, "RETRY_S", 0.02)
+
+    arguments = ["--url", "ws://livekit.test", "--token", "signed", "--width", "640", "--height", "360"]
+    assert pusher.main([*arguments, "--camera-index", str(video)]) == 1
+    assert [level > 128 for level in shown[:5]] == [False, True, False, True, False]  # from the start again
+    assert len(connections) == 2 and all(room.closed for room in connections)  # came back once, not twice
+    said = capsys.readouterr().err
+    assert "SERVER_SHUTDOWN" in said and "another board is publishing" in said

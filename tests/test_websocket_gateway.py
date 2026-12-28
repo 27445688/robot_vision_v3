@@ -484,7 +484,7 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
 
     async def _run() -> None:
         ws_robot = _InMemoryWebSocket()
-        ws_brain = _InMemoryWebSocket(query_params={"gaze_summary_hz": "2.0"})
+        ws_brain = _InMemoryWebSocket()
         t_robot = asyncio.create_task(handle_robot_websocket(ws_robot, "robot_3end", mgr))  # type: ignore[arg-type]
         t_brain = asyncio.create_task(handle_brain_websocket(ws_brain, "robot_3end", mgr))  # type: ignore[arg-type]
         try:
@@ -507,11 +507,10 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
             r_by_type = {m["type"]: m for m in [await ws_robot.client_recv_json() for _ in range(2)]}
             assert set(r_by_type) == {"gaze_target", "vision_feedback"}
 
-            b_by_type = {m["type"]: m for m in [await ws_brain.client_recv_json() for _ in range(3)]}
-            assert set(b_by_type) == {"gaze_target", "gaze_summary", "vision_feedback"}
+            b_by_type = {m["type"]: m for m in [await ws_brain.client_recv_json() for _ in range(2)]}
+            assert set(b_by_type) == {"gaze_target", "vision_feedback"}
             assert b_by_type["gaze_target"]["gaze_target"] == r_by_type["gaze_target"]["gaze_target"]
-            assert b_by_type["gaze_summary"]["gaze_target"]["target_name"] == "王小明"
-            assert b_by_type["gaze_summary"]["people_count"] == 1
+            assert b_by_type["gaze_target"]["gaze_target"]["target_name"] == "王小明"
             assert b_by_type["vision_feedback"]["source"] == "async_frame"
 
             # 3. Brain sends ASR directly on Brain channel -> Brain AND Robot receive vision_feedback!
@@ -547,10 +546,10 @@ def test_brain_ws_channel_parallel_pubsub_with_robot_ws(tmp_path: Path, monkeypa
                     },
                 }
             )
-            b_dir_types = {m["type"]: m for m in [await ws_brain.client_recv_json() for _ in range(3)]}
-            assert set(b_dir_types) == {"gaze_target", "gaze_summary", "directive_result"}
+            b_dir_types = {m["type"]: m for m in [await ws_brain.client_recv_json() for _ in range(2)]}
+            assert set(b_dir_types) == {"gaze_target", "directive_result"}
             assert b_dir_types["directive_result"]["result"]["ok"] is True
-            assert b_dir_types["gaze_summary"]["gaze_target"]["mode"] == "directive"
+            assert b_dir_types["gaze_target"]["gaze_target"]["mode"] == "directive"
 
             r_dir_gaze = await ws_robot.client_recv_json()
             assert r_dir_gaze["type"] == "gaze_target" and r_dir_gaze["source"] == "directive"
@@ -613,8 +612,8 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
 
     async def _run() -> None:
         ws_robot = _InMemoryWebSocket()
-        ws_brain = _InMemoryWebSocket(query_params={"gaze_summary_hz": "0"})
-        ws_slow_brain = _StallingWebSocket(query_params={"gaze_summary_hz": "0"})
+        ws_brain = _InMemoryWebSocket()
+        ws_slow_brain = _StallingWebSocket()
 
         t_robot = asyncio.create_task(handle_robot_websocket(ws_robot, "r_p1", mgr, send_timeout_s=0.08))  # type: ignore[arg-type]
         t_brain = asyncio.create_task(handle_brain_websocket(ws_brain, "r_p1", mgr, send_timeout_s=0.08))  # type: ignore[arg-type]
@@ -636,7 +635,7 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
             )
             await ws_robot.client_send_bytes(pack_stereo_packet_to_ws_binary(pkt))
             assert (await ws_robot.client_recv_json())["type"] == "gaze_target"
-            assert [(await ws_brain.client_recv_json())["type"] for _ in range(2)] == ["gaze_target", "gaze_summary"]
+            assert (await ws_brain.client_recv_json())["type"] == "gaze_target"
             # Wait for 80ms async_frame VLM to push to healthy Brain while slow Brain times out cleanly (< 0.35s)
             t_fb0 = time.perf_counter()
             b_fb = await ws_brain.client_recv_json(timeout_s=1.0)
@@ -666,8 +665,8 @@ def test_p1_ws_hardening_slow_subscriber_isolation_and_directive_dedup(tmp_path:
             assert "directive_result" in r_types
             assert r_types["directive_result"]["result"]["request_id"] == "rob_ask_1"
 
-            # Drain Brain messages from above (look_at gaze_target + gaze_summary + directive_result + robot's ask_vision)
-            for _ in range(4):
+            # Drain Brain messages from above (look_at gaze_target + directive_result + robot's ask_vision)
+            for _ in range(3):
                 await ws_brain.client_recv_json(timeout_s=1.0)
 
             # 2. Brain sends its OWN ask_vision -> Brain gets directive_result ONCE (no duplicate vision_feedback),

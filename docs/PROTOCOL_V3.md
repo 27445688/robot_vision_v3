@@ -20,9 +20,11 @@
 - 失败表现：HTTP 返回 401；WebSocket 在握手阶段被拒绝，客户端看到的是 HTTP 403。
 - `GET /health` 始终不需要令牌。
 
+**名字没有登记**：机器人登记表里有机器人用 LiveKit 时，只接受表里的 `robot_id`。其他名字的 WebSocket 握手和 HTTP 请求都返回 404，通常是名字写错了。
+
 ## 2. 公共约定
 
-- **坐标**：画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，双目时指左目画面。坐标只出现在 `gaze_target` 里，大脑和机器人收到的一样。V3 不输出转头角度。
+- **坐标**：画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，请按它换算，不要写死；双目时指左目画面。坐标只出现在 `gaze_target` 里，大脑和机器人收到的一样。V3 不输出转头角度。
 - **上传的角度**：`neck_yaw_deg`、`doa_deg` 以机器人正前方为 0°，**左正右负**；`neck_pitch_deg` **上正下负**。
 - **距离 `distance_m`**：沿相机光轴的深度，单位米。`depth_source` 说明来源：`stereo` 是双目深度，`mono_prior` 是单目按人体尺寸估计，`none` 表示没有距离。
 - **时间**：语音、指令和遥测都按到达 V3 的时刻计时，**各端时钟不需要同步**。请求里的 `ts_ms` 可以省略。
@@ -30,9 +32,9 @@
 
 ## 3. 机器人通道
 
-坐标默认发送，关掉的方法见 [README](../README.md#坐标)。
+画面走 LiveKit 时，机器人不必连接 V3，见[嵌入式接入](EMBEDDED_LIVEKIT.md)。需要直接从 V3 接收坐标时才连这个通道，不用上传任何东西。
 
-画面由 V3 从 LiveKit 取时，机器人只需连上这个通道接收坐标，不用上传任何东西。
+坐标默认发送，关掉的方法见 [README](../README.md#坐标)。
 
 ### 上行
 
@@ -92,7 +94,10 @@
 
 ## 4. 大脑通道
 
-连接后会先收到一条 `session_state`。地址参数 `gaze_summary_hz` 控制摘要频率：默认 2，最大 30，0 表示只在变化时推送。
+连接后会先收到一条 `session_state`，之后主要是两种消息：
+
+- **`gaze_target`**：每处理一帧一条，是这一帧的**状态**：谁在、在哪、正在跟踪谁。漏掉几条没有关系，下一条是完整的。
+- **`vision_feedback`**：每看一次图一条，说明**发生了什么**：回答、描述、情绪和事件。每条都要处理。
 
 ### 上行
 
@@ -208,13 +213,12 @@
 | `type` | 时机 |
 | :--- | :--- |
 | `vision_feedback` | 每次看图结束，无论由画面、语音还是对方的指令触发 |
-| `gaze_target` | 每处理完一帧，以及跟踪对象被指令改变时；与机器人通道的相同。大脑来不及接收时只保留最新一帧 |
-| `gaze_summary` | 跟踪对象、状态、人数或事件变化时立即推送，其余按 `gaze_summary_hz` 推送；内容是跟踪对象加每个人的简要状态，不含坐标 |
+| `gaze_target` | 每处理完一帧，以及跟踪对象被指令改变时；与机器人通道的相同。大脑来不及接收时只保留最新一帧。关掉坐标后照常推送，但 `face_box`、`body_box` 都为空。没有画面时不推送 |
 | `session_state` / `directive_result` / `asr_ack` / `pong` / `error` | 对应请求的回复 |
 
 ## 5. 输出报文
 
-### 跟踪对象和坐标 `gaze_target`
+### 谁在画面里 `gaze_target`
 
 ```json
 {
@@ -237,9 +241,16 @@
     {
       "person_id": "person_1",
       "name": "张三",
+      "label": "张三",
+      "identity_state": "identified",
       "face_box": {"x1": 579, "y1": 146, "x2": 701, "y2": 280},
       "body_box": {"x1": 400, "y1": 100, "x2": 880, "y2": 700},
-      "distance_m": 1.253
+      "distance_m": 1.253,
+      "facing_robot": true,
+      "lip_speaking": true,
+      "is_waving": false,
+      "held_objects": ["cup"],
+      "liveness_ok": true
     }
   ],
   "confidence": 0.94,
@@ -249,7 +260,8 @@
 ```
 
 - 大脑和机器人都会收到。WebSocket 外层信封为 `{"type": "gaze_target", "robot_id", "frame_id", "gaze_target", "compat_v2"}`；因指令改变跟踪对象时，信封里是 `"source": "directive"`，没有 `compat_v2`。
-- `target_person_id` 是正在跟踪的人，`face_box` 和 `body_box` 是他在这一帧里的坐标。`people` 列出画面里的所有人。
+- `target_person_id` 是正在跟踪的人，`face_box` 和 `body_box` 是他在这一帧里的坐标。
+- `people` 列出画面里的所有人。`label` 是描述里对这个人的称呼：认识的写姓名，不认识的写位置，例如“左边的人”“左边第二个人”。`identity_state` 为 `identified`（认识）、`pending`（正在确认）、`unknown`（不认识）或 `no_face`（没看到脸）。`held_objects` 是英文物品名。
 - `face_box` 为 `null` 表示这一帧看不到脸，例如背对镜头，此时可以改用 `body_box`。
 - `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，说明为什么跟踪这个人，见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
 - `state`：`tracking` 正常跟踪；`waiting` 指令的目标不在画面里；`idle` 没有目标，由机器人自行播放待机动作。
@@ -315,13 +327,12 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
   | `neutral` | 平静 | 其他情况，包括看不清脸 |
 
 - `emotion_intensity`：`emotion` 有多明显，`subtle`（细微）、`moderate`（明显）或 `strong`（强烈）。`emotion` 为 `neutral` 或没有时为空。
-- `label`：描述里怎么称呼这个人。认识的写姓名，不认识的写位置，例如“左边的人”“左边第二个人”。
 - `people` 与 `active_speaker` 结构相同，列出画面中的所有人，示例中从略。
 - `addressed_to_robot` 和 `deictic_target` 的 `probability` 是规则打分，不是校准过的概率。
 
 ### 事件 `events`
 
-格式为 `类型:人物编号[:细节]`：
+只出现在 `vision_feedback` 里，格式为 `类型:人物编号[:细节]`。排在最前面的是引发这次看图的事件，可能发生在几帧之前：
 
 | 事件 | 含义 |
 | :--- | :--- |
@@ -332,7 +343,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 | `object_presented:…:cup` | 手里拿着某物 |
 | `expression_changed:…:smile` | 表情变化：`smile`、`brow_shift`、`eyes_closed` |
 
-`gaze_summary` 里的 `events` 描述**当前这一帧**，挥手、举手、拿着东西会在持续期间一直出现，不要当成重复发生。`vision_feedback` 里排在最前面的是引发这次分析的事件，可能发生在几帧之前。
+一直挥手或拿着同一样东西时，后面几次看图里还会出现同样的事件，不要当成重复发生。
 
 ## 6. 错误
 

@@ -88,6 +88,23 @@ def test_flat_screen_spoof_face_cannot_steal_gaze() -> None:
     assert dec.command.target_person_id == "person_2"
 
 
+def test_everybody_in_the_frame_is_described_and_not_only_the_target() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    guest = _person("person_1", name="小明", z_m=0.8, lip_speaking=True)
+    guest.held_objects = ["cup"]
+    photo = _person("person_2", z_m=1.5, facing=False, liveness_ok=False)
+    photo.body_box, photo.gestures = Box(420, 100, 600, 460), ["waving"]
+    people = engine.step(_snap(1000, [guest, photo]), calibration=HostCalibrationConfig()).command.people
+    assert [(p.name, p.label, p.identity_state, p.distance_m) for p in people] == [
+        ("小明", "小明", "identified", 0.8),
+        (None, "右边的人", "unknown", 1.5),
+    ]
+    assert [(p.facing_robot, p.lip_speaking, p.is_waving, p.held_objects, p.liveness_ok) for p in people] == [
+        (True, True, False, ["cup"], True),
+        (False, False, True, [], False),
+    ]
+
+
 def test_newcomer_polite_glance_and_ambient_hysteresis_and_directive_override() -> None:
     cal = HostCalibrationConfig()
     engine = MultiPersonAttentionEngine("robot_a", RobotProfile())

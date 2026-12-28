@@ -137,7 +137,7 @@ class RobotSession:
 
     @property
     def sends_positions(self) -> bool:
-        """Whether robot and brain are told where people are; can be switched while V3 is running."""
+        """Whether anybody is told where people are; can be switched while V3 is running."""
         return self.calibration_store.current.attention.send_gaze_target
 
     def update_telemetry(self, telemetry: EmbeddedTelemetry) -> None:
@@ -795,7 +795,7 @@ class RobotSession:
             if newest is not None:
                 attention = self.attention.step(newest, calibration=cal, detect_events=False)
                 self._last_attention = attention
-                result["gaze_target"] = attention.command.without_positions()
+                result["gaze_target"] = attention.command.without_positions().model_dump()
                 await self._broadcast_gaze(newest, attention, "directive")
             return result
 
@@ -894,6 +894,7 @@ class RobotSession:
     def state_snapshot(self) -> dict[str, Any]:
         snap = self.frame_ring.latest()
         self._drop_texts_about_the_forgotten()
+        gaze = self._last_attention.command.without_positions().model_dump() if self._last_attention else None
         return {
             "robot_id": self.robot_id,
             "tenant_id": self.profile.tenant_id,
@@ -902,7 +903,7 @@ class RobotSession:
             "face_reid_runs": self._face_reid_runs,
             "face_reid_skips": self._face_reid_skips,
             "frame_ring": self.frame_ring.stats(),
-            "gaze_target": self._last_attention.command.without_positions() if self._last_attention else None,
+            "gaze_target": gaze,
             "latest_feedback": self._last_feedback.model_dump() if self._last_feedback else None,
             "people_count": len(snap.people) if snap else 0,
         }

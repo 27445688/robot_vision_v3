@@ -3,9 +3,9 @@
 本服务在 GPU 上分析机器人的摄像头画面，完成人物检测、姿态、人脸识别和多人注意力判断，然后输出两路结果：
 
 - **看到了什么**：`vision_feedback`，用户每说完一句话就看一次图，由视觉大模型给出回答、画面描述和情绪，发给对话大脑。没人说话时，画面有变化也会更新。
-- **人在哪里**：`gaze_target`，每处理一帧发一条，说明正在跟踪谁，以及每个人和他的脸在画面里的坐标，发给对话大脑和机器人。头怎么转由板载算法计算，V3 不输出转头角度。
+- **谁在哪里**：`gaze_target`，每处理一帧发一条，说明正在跟踪谁，以及每个人的位置、人脸坐标和状态（是否正对机器人、在挥手、拿着什么），发给对话大脑和机器人。头怎么转由板载算法计算，V3 不输出转头角度。
 
-画面由 V3 自己从 LiveKit 房间取，也可以由机器人推送。用户说的话由大脑推送。
+每台机器人把摄像头推到自己的 LiveKit 房间，V3 去取；也可以直接推给 V3。用户说的话由大脑推送。
 
 面向固定在桌面上的社交陪伴机器人，交互距离 0.25–3.5 m。不做移动导航，也不做机械臂抓取。
 
@@ -14,7 +14,7 @@
 | 项 | 默认 | 可选 |
 | :--- | :--- | :--- |
 | 相机 | 单目 RGB，1280×720 | 全局快门双目并排（SxS） |
-| 画面来源 | 机器人通过 WebSocket 推送 | V3 从 LiveKit 房间订阅，见[配置方法](#从-livekit-取画面) |
+| 画面来源 | 每台机器人一个 LiveKit 房间，V3 去取，见[配置方法](#从-livekit-取画面) | 机器人通过 WebSocket 直接推给 V3，只适合局域网 |
 | 发送坐标 | 打开，大脑和机器人都能收到 | [可以关掉](#坐标) |
 | 服务配置 | `config/server.5090_mono_rgb.json` | `config/server.5090_full_gpu.json` |
 | 快层（每帧运行） | 5 个 TensorRT FP16 引擎：RF-DETR Small、RTMW-L 133 点、SCRFD-10G、ArcFace R50、OSNet-AIN | 另加 Fast-FoundationStereo |
@@ -83,7 +83,7 @@ flowchart TB
 | 目录 | 内容 |
 | :--- | :--- |
 | `vision_v3/` | 服务端 |
-| `edge_sender/` | 机器人端推流客户端（WebSocket、USB 相机） |
+| `edge_sender/` | 机器人端推流程序：把摄像头或视频文件推到 LiveKit，或直接推给 V3 |
 | `brain_sdk/` | 大脑端 Python SDK |
 | `config/` | 服务配置、热更新标定、机器人登记表 |
 | `scripts/` | 5090 启动、看门狗、开机自启、TensorRT 引擎构建 |
@@ -114,7 +114,7 @@ python3 -m vision_v3 bench --robots 16 --frames 12   # 离线并发演练，延�
 | `server.5090_qwen4.json`、`server.5090_qwen35_9b.json` | 只联调大模型，快层是假后端 |
 | `server.json` | 本地开发：快层是假后端，大模型指向本机 SGLang，带云端兜底 |
 
-另有 `calibration.json`（可热更新的业务阈值）和机器人登记表：`robots.example.json` 演示租户、麦克风位置和相机标定，`robots.live.example.json` 演示从 LiveKit 取画面。
+另有 `calibration.json`（可热更新的业务阈值）和机器人登记表：`robots.example.json` 演示租户、麦克风位置和相机标定，`robots.live.example.json` 是三台机器人从 LiveKit 取画面的例子。
 
 ## 在 RTX 5090 上运行
 
@@ -131,28 +131,55 @@ scripts\start_vision_v3_5090.bat --with-qwen4
 
 ### 从 LiveKit 取画面
 
-不做这一步时，画面仍由机器人推送。
+每台机器人一个 LiveKit 房间，**房间名就是机器人名**。板子把摄像头推进自己的房间，V3 到同名的房间去取，大脑用同一个名字连 V3，三方就对上了，多台同时推也不会串。不做这一步时，画面由机器人通过 WebSocket 直接推送。
 
 1. 在 `.venv` 里安装客户端：`pip install -e ".[live]"`。
-2. 把 `config\robots.live.example.json` 复制为 `runtime_state\robots.json`，填写房间名 `room` 和发布摄像头的参与者身份 `source`。机器人的名字要和大脑使用的 `robot_id` 一致。
+2. 把 `config\robots.live.example.json` 复制为 `runtime_state\robots.json`，列出所有机器人，名字要和大脑使用的 `robot_id` 完全一致。
+   - 房间名和机器人名不同时，写成 `"live_camera": {"room": "现有的房间名"}`。
+   - 画面直接推给 V3 的机器人也要列出来，写 `{}` 就行。
 3. 设置以下变量。手动启动时在同一个窗口里执行；常驻运行时写进 `runtime_state\env.5090.bat`。
 
+   ```bat
+   set "ROBOTS_CONFIG=runtime_state\robots.json"
+   set "LIVEKIT_URL=ws://你的LiveKit地址:7880"
+   set "LIVEKIT_API_KEY=你的Key"
+   set "LIVEKIT_API_SECRET=你的Secret"
+   ```
+
+4. 在同一个窗口里给每块板子生成一个令牌，发给嵌入式：
+
+   ```bat
+   .venv\Scripts\python.exe -m vision_v3 camera-token annie-b --robots runtime_state\robots.json
+   ```
+
+   它只能往 `annie-b` 的房间推流，不能看画面，也进不了别的房间。默认一年有效，用 `--days` 修改。板子怎么推，见[嵌入式接入](docs/EMBEDDED_LIVEKIT.md)。
+
+**V3 只认登记过的名字。** 登记表里有机器人用 LiveKit 时，用别的名字来连会被拒绝，握手返回 404。新增机器人要改登记表，然后重启 V3。
+
+**没有板子时**，用视频文件代替，播完会从头再放。三台就开三个窗口，各用各的令牌：
+
 ```bat
-set "ROBOTS_CONFIG=runtime_state\robots.json"
-set "LIVEKIT_URL=ws://你的LiveKit地址:7880"
-set "LIVEKIT_API_KEY=你的Key"
-set "LIVEKIT_API_SECRET=你的Secret"
+.venv\Scripts\python.exe -m edge_sender.livekit_camera --url ws://你的LiveKit地址:7880 --token 令牌 --camera-index D:\test.mp4
 ```
 
-V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也不发布任何内容。断线后每 5 秒重连一次，连接状态见 `GET /api/v3/metrics` 的 `live_cameras`。运行 V3 的机器必须能访问 LiveKit 服务器。
+**有没有接通**，看 `GET /api/v3/metrics` 的 `live_cameras`：
 
-几台机器人共用一路摄像头时，每登记一台就会多分析一遍，只登记正在使用的更省 GPU。
+| `state` | 含义 |
+| :--- | :--- |
+| `connecting` | 正在连接 LiveKit，失败后每 5 秒重试，原因在 V3 日志里 |
+| `waiting_for_camera` | 已进入房间，摄像头还没有开始推流 |
+| `streaming` | 正常 |
+| `failing` | 收到了画面，但处理出错，原因在 V3 日志里 |
+
+LiveKit 重启或断网后会自动恢复。摄像头显示在推流、却连续 10 秒没有画面时，V3 会退出房间重新进入。
+
+V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也不发布任何内容。运行 V3 的机器必须能访问 LiveKit 服务器。LiveKit 放在公网时需要域名和证书，见[官方部署文档](https://docs.livekit.io/transport/self-hosting/deployment/)。
 
 ### 坐标
 
-默认打开。每处理一帧，大脑通道和机器人通道都会收到一条 `gaze_target`：正在跟踪谁，画面里每个人的人物框和人脸框。格式见[通信协议](docs/PROTOCOL_V3.md#跟踪对象和坐标-gaze_target)。
+默认打开。每处理一帧，大脑通道和机器人通道都会收到一条 `gaze_target`：正在跟踪谁，画面里每个人的人物框和人脸框。格式见[通信协议](docs/PROTOCOL_V3.md#谁在画面里-gaze_target)。
 
-不需要时可以关掉，画面描述和情绪不受影响：
+不需要时可以关掉。关掉后机器人通道不再收到 `gaze_target`；大脑仍会收到，知道画面里有谁，只是人物框和人脸框为空。画面描述和情绪不受影响：
 
 - **临时**：执行下面这条命令，立即生效，不用重启；V3 重启后恢复打开。
 
@@ -170,7 +197,7 @@ V3 以隐藏身份进入房间，只订阅这一路视频，不取声音，也�
 - 同一租户的机器人共用一份，不同租户互相看不到。租户在机器人登记表的 `tenant_id` 里设置，默认都是 `default`。
 - 旧版的 `data/galleries/` 和 `runtime_state/galleries/` 不再使用，也不会迁移。里面有照片，请手动删除。
 
-有画面时，可以用大脑 SDK 自检。输出里的 `directive_result` 是记住的结果，`last_gaze_summary` 里应出现这个名字，`last_positions` 是最新一帧的坐标：
+有画面时，可以用大脑 SDK 自检。输出里的 `directive_result` 是记住的结果，`last_positions` 是最新一帧，`people` 里应出现这个名字：
 
 ```bash
 python -m brain_sdk.ws_client --url ws://127.0.0.1:8780 --robot annie-a --remember 小明
@@ -184,7 +211,8 @@ python -m brain_sdk.ws_client --url ws://127.0.0.1:8780 --robot annie-a --forget
 ## 对外开放前必须处理
 
 - **鉴权默认关闭。** 没有设置 `VISION_V3_API_TOKEN` 时，所有接口都不校验身份，而服务监听 `0.0.0.0:8780`。
-- **令牌全局共用。** 持有令牌就能访问任意机器人和任意租户的人脸库，也能修改全局阈值。请只发给可信的后端，不要放进机器人固件。
+- **令牌全局共用。** 持有令牌就能访问任意机器人和任意租户的人脸库，也能修改全局阈值。请只发给可信的后端，不要放进机器人固件。板子只需要它自己的 LiveKit 令牌，也不要放 LiveKit 的 API Secret。
+- **连接没有加密。** V3 只提供 `http://` 和 `ws://`。大脑和 V3 之间要走公网时，请在前面加一层带证书的反向代理，或者走 VPN。
 - **Qwen4 端口默认无鉴权。** `start_qwen4_5090.bat` 监听 `0.0.0.0:8888`。只供本机使用时先 `set HOST=127.0.0.1`；需要共享时设置 `API_KEY`，并把同一个值写入网关的 `VLM_API_KEY`。
 - **人脸库没有加密。** `data/faces.sqlite3` 里有姓名和人脸特征，也没有保留期限和授权记录。人脸特征属于敏感个人信息，上线前需要自行补上这些措施。
 
@@ -194,5 +222,6 @@ python -m brain_sdk.ws_client --url ws://127.0.0.1:8780 --robot annie-a --forget
 
 - [架构设计](docs/ARCHITECTURE_V3.md)：模型与部署、并发机制、身份判定、注意力、什么时候看图、已知限制
 - [通信协议](docs/PROTOCOL_V3.md)：WebSocket / HTTP 接口、报文格式、v2 迁移
+- [嵌入式接入](docs/EMBEDDED_LIVEKIT.md)：板子怎么把摄像头推到 LiveKit
 - [v2 资产复用清单](docs/ASSET_REUSE_MATRIX.md)
 - [RTX 5090 压测报告](docs/RTX_5090_32G_QWEN4_BENCHMARK_REPORT.md)：历史实测记录，请先读开头的“阅读说明”

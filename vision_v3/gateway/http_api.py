@@ -29,7 +29,7 @@ from vision_v3.gateway.ws_protocol import (
 )
 from vision_v3.ingest.livekit_camera import LiveCameras
 from vision_v3.perception.stereo import split_sxs_stereo
-from vision_v3.session.manager import SessionManager
+from vision_v3.session.manager import SessionManager, UnknownRobotError
 
 
 class FrameIngestRequest(BaseModel):
@@ -132,6 +132,10 @@ def create_app(manager: SessionManager | None = None) -> FastAPI:
                     headers={"WWW-Authenticate": "Bearer"},
                 )
         return await call_next(request)
+
+    @app.exception_handler(UnknownRobotError)
+    async def _unknown_robot(_request: Request, exc: UnknownRobotError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     @app.get("/health")
     def health() -> dict[str, Any]:

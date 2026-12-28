@@ -21,6 +21,7 @@ from vision_v3.contracts.messages import (
     VisionDirective,
 )
 from vision_v3.core.types import Person3D, WorldSnapshot
+from vision_v3.semantic.marks import choose_marks
 
 
 def angle_diff_deg(a: float, b: float) -> float:
@@ -528,6 +529,7 @@ class MultiPersonAttentionEngine:
             self._current_target_id = None
             self._current_mode = "idle"
 
+        labels = {m.person_id: m.label for m in choose_marks(snapshot.people, snapshot.frame.width, snapshot.frame.height)}
         cmd = GazeTargetCommand(
             robot_id=self.robot_id,
             frame_id=snapshot.frame.frame_id,
@@ -546,9 +548,16 @@ class MultiPersonAttentionEngine:
                 PersonInFrame(
                     person_id=p.person_id,
                     name=p.name if p.identity_state == "identified" else None,
+                    label=labels.get(p.person_id),
+                    identity_state=p.identity_state,  # type: ignore[arg-type]
                     face_box=snapshot.pixel_box(p.face_box),
                     body_box=snapshot.pixel_box(p.body_box),
                     distance_m=round(p.distance_m, 3) if p.distance_m is not None else None,
+                    facing_robot=p.facing_robot,
+                    lip_speaking=p.lip_speaking,
+                    is_waving=p.is_waving,
+                    held_objects=list(p.held_objects),
+                    liveness_ok=p.liveness_ok,
                 )
                 for p in snapshot.people
             ],

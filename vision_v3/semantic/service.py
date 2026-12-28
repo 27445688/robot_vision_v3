@@ -5,9 +5,8 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from vision_v3.attention.engine import AttentionDecision
 from vision_v3.config import HostCalibrationConfig, SemanticVlmConfig
 from vision_v3.contracts.messages import (
     AsrEvent,
@@ -20,6 +19,9 @@ from vision_v3.semantic.annoyance import AnnoyanceCheck
 from vision_v3.semantic.decider import Decider, HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks, finish_text
 from vision_v3.semantic.vlm_client import FakeVlmClient, OpenAICompatVlmClient, VlmClient
+
+if TYPE_CHECKING:  # the attention engine uses this package for its labels
+    from vision_v3.attention.engine import AttentionDecision
 
 # The emotions and intensities the brain can react to -> Chinese display labels
 EMOTION_ZH: dict[str, str] = {

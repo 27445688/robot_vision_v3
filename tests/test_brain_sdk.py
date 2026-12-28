@@ -164,7 +164,6 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
 
     async def _run() -> None:
         feedbacks: list[dict[str, Any]] = []
-        summaries: list[dict[str, Any]] = []
         positions: list[dict[str, Any]] = []
         states: list[dict[str, Any]] = []
 
@@ -176,18 +175,16 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
             "ws://127.0.0.1:8780",
             "robot_sdk",
             auth_token="brain-sdk-secret",
-            gaze_summary_hz=4.0,
             auto_reconnect=True,
             reconnect_min_s=0.03,
             reconnect_max_s=0.1,
             on_feedback=feedbacks.append,
-            on_gaze_summary=summaries.append,
             on_positions=positions.append,
             on_session_state=states.append,
             connector=_fake_connector,
         )
         try:
-            assert brain.endpoint_url == "ws://127.0.0.1:8780/ws/v3/brain/robot_sdk?gaze_summary_hz=4"
+            assert brain.endpoint_url == "ws://127.0.0.1:8780/ws/v3/brain/robot_sdk"
             async with brain:
                 assert seen_connect_kwargs[0]["additional_headers"]["Authorization"] == "Bearer brain-sdk-secret"
                 assert seen_connect_kwargs[0]["proxy"] is None
@@ -195,7 +192,7 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
                 rtt = await brain.ping(timeout_s=2.0)
                 assert rtt is not None and rtt >= 0.0
 
-                # Push a frame from Robot -> Brain SDK receives gaze_summary + async vision_feedback
+                # Push a frame from Robot -> Brain SDK receives gaze_target + async vision_feedback
                 pkt = build_stereo_packet(
                     robot_id="robot_sdk",
                     frame_id=1,
@@ -210,9 +207,8 @@ def test_brain_sdk_typed_commands_auth_callbacks_and_auto_reconnect(tmp_path: Pa
                 await ws_robot.client_recv_json(timeout_s=2.0)
                 await ws_robot.client_recv_json(timeout_s=2.0)
                 await asyncio.sleep(0.08)
-                assert brain.stats.gaze_summary_received >= 1
-                assert brain.stats.feedback_received >= 1
-                assert len(summaries) >= 1 and len(feedbacks) >= 1
+                assert brain.stats.positions_received == len(positions) == 1
+                assert brain.stats.feedback_received == len(feedbacks) == 1
                 assert positions[0]["gaze_target"]["people"][0]["body_box"] is not None
 
                 # Strongly-typed directives with awaitable response futures

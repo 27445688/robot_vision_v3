@@ -33,6 +33,11 @@ def main(argv: list[str] | None = None) -> int:
     check_p.add_argument("--calibration", default="config/calibration.json")
     check_p.add_argument("--robots", default="config/robots.example.json")
 
+    token_p = sub.add_parser("camera-token", help="Print the LiveKit token for the board of one robot")
+    token_p.add_argument("robot")
+    token_p.add_argument("--robots", default="config/robots.example.json")
+    token_p.add_argument("--days", type=int, default=365)
+
     schema_p = sub.add_parser("export-schema", help="Export 3-end JSON Schemas for Embedded & Brain CI")
     schema_p.add_argument("--output", type=Path, default=None)
 
@@ -74,6 +79,15 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "camera-token":
+        from vision_v3.ingest.livekit_camera import camera_token
+
+        try:
+            print(camera_token(args.robot, load_robot_registry(args.robots), days=args.days))
+        except RuntimeError as exc:
+            parser.exit(1, f"{exc}\n")
         return 0
 
     if args.command == "export-schema":

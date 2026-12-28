@@ -5,8 +5,9 @@
 - **目标形态**：固定在桌面上的社交陪伴机器人。主要互动区 0.25–2.0 m，超过 3.5 m 的人不参与注意力判断。
 - **明确不做**：移动 SLAM、导航避障、机械臂抓取。
 - **相机输入**：默认单目 RGB（1280×720，其他分辨率和竖屏可自适应）。可选全局快门双目：左右目硬同步后横向拼成一帧（`layout="sxs"`，例如 `1280×480` 是两个 `640×480`）。两种输入走同一条链路，双目只是多跑一个深度分支。
-- **画面来源**：V3 从 LiveKit 房间订阅（`ingest/livekit_camera.py`），或由机器人通过 WebSocket 推送。LiveKit 只提供画面，没有舵机角、声源方向和拍摄时间，所以按到达 V3 的时刻计时。
-- **不控制转头**：V3 只给出人物和人脸在画面里的像素坐标，转头由板载算法计算。坐标默认发给大脑和机器人，可以用 `attention.send_gaze_target` 关掉。
+- **画面来源**：每台机器人一个 LiveKit 房间，房间名默认就是机器人名，V3 去订阅（`ingest/livekit_camera.py`）；局域网里也可以由机器人通过 WebSocket 直接推送。LiveKit 只提供画面，没有舵机角、声源方向和拍摄时间，所以按到达 V3 的时刻计时。
+- **为什么走 LiveKit**：模拟公网丢包 1% 时，直接推 JPEG 每秒只剩约 3 张、晚 1 秒多，LiveKit 约 13 张、晚 0.07 秒。同样的 720p 画面，直接推每台约 13 Mbps，LiveKit 约 1.4 Mbps。局域网里 LiveKit 只多约 0.02 秒。以上是模拟网络的结果，不是真机。
+- **不控制转头**：V3 只给出人物和人脸在画面里的像素坐标，转头由板载算法计算。坐标随 `gaze_target` 发给大脑和机器人，可以用 `attention.send_gaze_target` 关掉。
 
 ## 2. 模型与部署
 
@@ -42,7 +43,7 @@
 2. **每个分支一个工作线程，跨机器人合批**：DetPose 与 StereoDepth 并行，FaceReID 在 DetPose 之后。请求最多等待 `max_wait_ms`（默认 6 ms，双目深度 10 ms）凑批，批大小上限是 `batch_buckets` 的最大值。TensorRT 引擎支持动态批大小，不会补齐到固定分桶。
 3. **跳过不必要的人脸识别**：画面里所有人都已识别时，FaceReID 每 `identified_refresh_ms`（默认 1 s）才运行一次；有新人、有人重叠或身份未定时立即运行。人脸坐标不受影响：每一帧都由当帧的 68 个脸部关键点算出。
 4. **慢任务不挡快层**：两份生产配置都开启了 `async_frame_semantic`，双目配置另外开启了 `async_stereo`，大模型和双目深度都在后台刷新。
-5. **最新帧优先**：WebSocket 每个连接只保留一帧待处理，来不及处理的旧帧直接丢弃并计入 `dropped_frames`。
+5. **最新帧优先**：WebSocket 每个连接只保留一帧待处理，来不及处理的旧帧直接丢弃并计入 `dropped_frames`；LiveKit 的画面和发给大脑的 `gaze_target` 也只保留最新一帧。
 6. **阈值与模型分离**：模型只输出原始分数，业务阈值集中在 `config/calibration.json`，见[第 7 节](#7-标定与热更新)。
 7. **按说话时段选画面**（`session/views.py`）：文字送到时，用户通常已经说完约 1 秒，手里的东西可能已经放下。所以 V3 按大脑给出的说话起止时间，从最近 10 秒里取出那一段，挑出最合适的一帧：先看说话人手里有没有东西，再看是否正脸朝向机器人，然后比较清晰度和先后。没有说话时间（例如打字）时，在最近 2 秒里挑。
 8. **分段耗时**（`core/clock.py`）：记录 `capture_age_ms`、`batch_queue_ms`、`fast_infer_ms`、`fusion_attn_ms`、`semantic_ms`、`dispatch_ms`，可在 `/api/v3/metrics` 查看 P50 / P95 / P99。
@@ -140,7 +141,7 @@
 
 | 字段 | 默认 | 含义 |
 | :--- | :---: | :--- |
-| `attention.send_gaze_target` | true | 是否给大脑和机器人发送跟踪对象和坐标 |
+| `attention.send_gaze_target` | true | 是否发送坐标。关掉后机器人收不到 `gaze_target`，大脑收到的里面坐标为空 |
 | `identity.face_reject_similarity` | 0.25 | 清晰人脸低于此值，视为“不是这个人” |
 | `semantic_trigger.urgent_event_interval_ms` | 1000 | 挥手、快速走过触发看图的最小间隔 |
 | `semantic_trigger.min_event_interval_ms` | 3000 | 其他画面变化触发看图的最小间隔 |
@@ -155,7 +156,8 @@
 **安全**
 
 - 鉴权默认关闭，令牌全局共用，不区分租户和机器人（见 [README](../README.md#对外开放前必须处理)）。
-- 未登记的 `robot_id` 会自动归入 `default` 租户并创建会话，连查询接口 `GET /api/v3/sessions/{robot_id}` 也会创建，可能占满 `max_concurrent_robots`。
+- 没有机器人使用 LiveKit 时，未登记的 `robot_id` 会自动归入 `default` 租户并创建会话，连查询接口 `GET /api/v3/sessions/{robot_id}` 也会创建，可能占满 `max_concurrent_robots`。有机器人使用 LiveKit 时，未登记的名字一律返回 404。
+- 给板子的 LiveKit 令牌不能单独作废。泄露后只能往那台机器人的房间推流；要让它失效，只能更换 LiveKit 的 API Secret，所有令牌都要重新生成。
 
 **感知**
 

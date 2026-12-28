@@ -19,6 +19,10 @@ from vision_v3.semantic.service import UnifiedSemanticService
 from vision_v3.session.robot_session import RobotSession
 
 
+class UnknownRobotError(LookupError):
+    """The robot registry does not list this name."""
+
+
 class SessionManager:
     """Owns shared stateless pools and manages N concurrent per-robot sessions."""
 
@@ -59,6 +63,8 @@ class SessionManager:
             existing = self._sessions.get(rid)
             if existing is not None:
                 return existing
+            if not self.robot_registry.knows(rid):
+                raise UnknownRobotError(f"robot {rid!r} is not registered")
             if len(self._sessions) >= self.server_config.service.max_concurrent_robots:
                 self._evict_idle_locked()
             if len(self._sessions) >= self.server_config.service.max_concurrent_robots:

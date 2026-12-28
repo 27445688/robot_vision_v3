@@ -2,9 +2,8 @@
 
 Connects an LLM / Dialog Brain backend directly to Robot Vision V3 without routing through
 the embedded robot process:
-  - Receives real-time ``vision_feedback`` (scene changes, wave greetings, expression shifts, ASR),
-    ``gaze_target`` with everybody's position in every frame, and rate-capped ``gaze_summary``
-    updates via async/sync callbacks.
+  - Receives ``vision_feedback`` for every look (scene changes, waves, ASR) and ``gaze_target`` for
+    every frame (who is there, where, and whom V3 follows) via async/sync callbacks.
   - Sends typed ``send_asr()``, ``look_at()``, ``ask_vision()``, ``release_gaze()``,
     ``remember_face()``, ``forget_face()``, ``list_faces()`` and ``request_state()`` commands (with
     optional awaitable request/response futures).
@@ -47,14 +46,12 @@ class BrainStreamStats:
     connect_count: int = 0
     reconnect_count: int = 0
     feedback_received: int = 0
-    gaze_summary_received: int = 0
     positions_received: int = 0
     directive_results_received: int = 0
     asr_acks_received: int = 0
     errors: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=200))
     ping_rtt_ms: float | None = None
     last_feedback: dict[str, Any] | None = None
-    last_gaze_summary: dict[str, Any] | None = None
     last_positions: dict[str, Any] | None = None
     last_session_state: dict[str, Any] | None = None
 
@@ -68,13 +65,11 @@ class BrainVisionWsClient:
         robot_id: str,
         *,
         auth_token: str | None = None,
-        gaze_summary_hz: float = 2.0,
         auto_reconnect: bool = True,
         reconnect_min_s: float = 0.5,
         reconnect_max_s: float = 10.0,
         heartbeat_interval_s: float = 0.0,
         on_feedback: Callable[[dict[str, Any]], Any] | None = None,
-        on_gaze_summary: Callable[[dict[str, Any]], Any] | None = None,
         on_positions: Callable[[dict[str, Any]], Any] | None = None,
         on_session_state: Callable[[dict[str, Any]], Any] | None = None,
         on_directive_result: Callable[[dict[str, Any]], Any] | None = None,
@@ -86,13 +81,11 @@ class BrainVisionWsClient:
         if not self.robot_id:
             raise ValueError("robot_id must be non-empty")
         self.auth_token = auth_token
-        self.gaze_summary_hz = max(0.0, min(30.0, float(gaze_summary_hz)))
         self.auto_reconnect = auto_reconnect
         self.reconnect_min_s = max(0.02, float(reconnect_min_s))
         self.reconnect_max_s = max(self.reconnect_min_s, float(reconnect_max_s))
         self.heartbeat_interval_s = max(0.0, float(heartbeat_interval_s))
         self._on_feedback = on_feedback
-        self._on_gaze_summary = on_gaze_summary
         self._on_positions = on_positions
         self._on_session_state = on_session_state
         self._on_directive_result = on_directive_result
@@ -116,9 +109,6 @@ class BrainVisionWsClient:
         base = self.base_ws_url
         if "/ws/v3/brain/" not in base:
             base = f"{base}/ws/v3/brain/{self.robot_id}"
-        sep = "&" if "?" in base else "?"
-        if "gaze_summary_hz=" not in base:
-            base = f"{base}{sep}gaze_summary_hz={self.gaze_summary_hz:g}"
         return base
 
     @property
@@ -195,10 +185,6 @@ class BrainVisionWsClient:
                     fut.set_result(msg)
             self._pending_state_futs.clear()
             await self._dispatch_cb(self._on_session_state, msg)
-        elif mtype == "gaze_summary":
-            self.stats.gaze_summary_received += 1
-            self.stats.last_gaze_summary = msg
-            await self._dispatch_cb(self._on_gaze_summary, msg)
         elif mtype == "gaze_target":
             self.stats.positions_received += 1
             self.stats.last_positions = msg.get("gaze_target")
@@ -486,18 +472,10 @@ class BrainVisionWsClient:
 
 async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     token = args.token or os.environ.get("VISION_V3_API_TOKEN", "").strip() or None
-    events_log: list[dict[str, Any]] = []
-
-    def _record(msg: dict[str, Any]) -> None:
-        events_log.append(msg)
-
     async with BrainVisionWsClient(
         args.url,
         args.robot,
         auth_token=token,
-        gaze_summary_hz=args.gaze_summary_hz,
-        on_feedback=_record,
-        on_gaze_summary=_record,
     ) as brain:
         ping_ms = await brain.ping()
         dir_resp = None
@@ -518,11 +496,9 @@ async def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "robot_id": args.robot,
             "ping_rtt_ms": ping_ms,
             "feedback_received": brain.stats.feedback_received,
-            "gaze_summary_received": brain.stats.gaze_summary_received,
             "positions_received": brain.stats.positions_received,
             "directive_result": dir_resp,
             "last_feedback": brain.stats.last_feedback,
-            "last_gaze_summary": brain.stats.last_gaze_summary,
             "last_positions": brain.stats.last_positions,
             "errors": list(brain.stats.errors),
         }
@@ -535,7 +511,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--url", default="ws://127.0.0.1:8780")
     p.add_argument("--robot", default="robot_a")
     p.add_argument("--token", default="", help="Optional Bearer auth token (or env VISION_V3_API_TOKEN)")
-    p.add_argument("--gaze-summary-hz", type=float, default=2.0)
     p.add_argument("--asr", default="", help="Optional ASR utterance text to send")
     p.add_argument("--ask", default="", help="Optional ask_vision directive question")
     p.add_argument("--look-at", default="", help="Optional target person name for look_at directive")

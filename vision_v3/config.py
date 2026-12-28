@@ -285,8 +285,8 @@ CameraProfile = StereoCameraProfile
 class LiveCameraConfig(StrictModel):
     """A LiveKit camera that V3 watches itself. Server address and keys come from the environment."""
 
-    room: str = Field(..., min_length=1)
-    source: str = Field(..., min_length=1)  # identity of the participant that publishes the camera
+    room: str = ""  # empty: the room is called like the robot
+    source: str = Field(default="camera-a", min_length=1)  # identity of the participant that publishes the camera
     max_fps: float = Field(default=15.0, gt=0.0, le=60.0)
 
 
@@ -299,6 +299,20 @@ class RobotProfile(StrictModel):
 
 class RobotRegistryConfig(StrictModel):
     robots: dict[str, RobotProfile] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _name_rooms_after_their_robots(self) -> RobotRegistryConfig:
+        for robot_id, profile in self.robots.items():
+            if not robot_id or robot_id != robot_id.strip():
+                raise ValueError(f"robot name {robot_id!r} is empty or has spaces around it")
+            if profile.live_camera is not None and not profile.live_camera.room:
+                profile.live_camera.room = robot_id
+        return self
+
+    def knows(self, robot_id: str) -> bool:
+        """Robots that push their own frames need not be listed. Once V3 fetches the pictures itself, a
+        name that is not listed can only be a mistyped one: it would never get a picture."""
+        return robot_id in self.robots or not any(p.live_camera for p in self.robots.values())
 
     def profile_for(self, robot_id: str) -> RobotProfile:
         return self.robots.get(robot_id, RobotProfile())

@@ -28,6 +28,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from PIL import Image
 
 from vision_v3.attention.engine import AttentionDecision
@@ -41,8 +42,7 @@ from vision_v3.contracts.messages import (
 from vision_v3.core.types import StereoFrame, WorldSnapshot
 from vision_v3.gateway.auth import check_ws_auth
 from vision_v3.perception.stereo import split_sxs_stereo
-from vision_v3.semantic.marks import choose_marks
-from vision_v3.session.manager import SessionManager
+from vision_v3.session.manager import SessionManager, UnknownRobotError
 from vision_v3.session.robot_session import RobotSession
 
 try:
@@ -128,21 +128,38 @@ def _build_stereo_frame(meta: StereoFrameMeta, raw_jpeg: bytes, received_ts_ms: 
     )
 
 
-def _positions_message(
+def _gaze_message(
     session: RobotSession, snapshot: WorldSnapshot, attention: AttentionDecision, source: str
 ) -> dict[str, Any]:
-    """Whom V3 follows and where everybody is in this frame, the same for the robot and the brain."""
+    """Who is in this frame and whom V3 follows, the same for the robot and the brain."""
+    command = attention.command if session.sends_positions else attention.command.without_positions()
     message: dict[str, Any] = {
         "type": "gaze_target",
         "robot_id": session.robot_id,
         "frame_id": snapshot.frame.frame_id,
-        "gaze_target": attention.command.model_dump(),
+        "gaze_target": command.model_dump(),
     }
     if source == "directive":
         message["source"] = source
     else:
         message["compat_v2"] = session.compat_payloads(snapshot, attention)
     return message
+
+
+async def _open_session(websocket: WebSocket, robot_id: str, mgr: SessionManager) -> RobotSession | None:
+    """The robot's session, or None after refusing the handshake."""
+    if not check_ws_auth(websocket, mgr.server_config.service.auth_token_env):
+        await websocket.close(code=4401, reason="unauthorized")
+    elif not robot_id.strip():
+        await websocket.close(code=1008, reason="robot_id must be non-empty")
+    else:
+        try:
+            return mgr.get_or_create(robot_id)
+        except UnknownRobotError as exc:  # accepting it would leave a mistyped name without a picture forever
+            await websocket.send_denial_response(JSONResponse({"detail": str(exc)}, status_code=404))
+        except RuntimeError as exc:
+            await websocket.close(code=1013, reason=str(exc))
+    return None
 
 
 async def handle_robot_websocket(
@@ -153,20 +170,10 @@ async def handle_robot_websocket(
     send_timeout_s: float = WS_SEND_TIMEOUT_S,
 ) -> None:
     """Serve a bidirectional WebSocket session for one desktop robot."""
-    if not check_ws_auth(websocket, mgr.server_config.service.auth_token_env):
-        await websocket.close(code=4401, reason="unauthorized")
+    session = await _open_session(websocket, robot_id, mgr)
+    if session is None:
         return
-
-    rid = robot_id.strip()
-    if not rid:
-        await websocket.close(code=1008, reason="robot_id must be non-empty")
-        return
-
-    try:
-        session = mgr.get_or_create(rid)
-    except RuntimeError as exc:
-        await websocket.close(code=1013, reason=str(exc))
-        return
+    rid = session.robot_id
 
     await websocket.accept()
     send_lock = asyncio.Lock()
@@ -258,7 +265,7 @@ async def handle_robot_websocket(
                 return
         elif local_gaze_directive_ids:
             return
-        await safe_send(_positions_message(session, snapshot, attention, source))
+        await safe_send(_gaze_message(session, snapshot, attention, source))
 
     async def result_worker() -> None:
         """Positions for every frame that reached V3 another way, e.g. from its own LiveKit camera."""
@@ -269,7 +276,7 @@ async def handle_robot_websocket(
             if item is None:
                 continue
             snapshot, attention = item
-            await safe_send(_positions_message(session, snapshot, attention, "frame"))
+            await safe_send(_gaze_message(session, snapshot, attention, "frame"))
 
     session.set_async_feedback_handler(on_async_feedback)
     session.add_feedback_listener(on_external_feedback)
@@ -506,93 +513,25 @@ async def handle_robot_websocket(
         await asyncio.gather(worker_task, result_task, *bg_tasks, return_exceptions=True)
 
 
-def _compact_gaze_summary(
-    robot_id: str,
-    snapshot: WorldSnapshot,
-    attention: AttentionDecision,
-    *,
-    source: str,
-) -> dict[str, Any]:
-    """Build lightweight Brain-oriented gaze & presence summary (no heavy raw frame/keypoints)."""
-    frame = snapshot.frame
-    labels = {m.person_id: m.label for m in choose_marks(snapshot.people, frame.width, frame.height)}
-    people_summary = [
-        {
-            "person_id": p.person_id,
-            "name": p.name if p.identity_state == "identified" else None,
-            "label": labels.get(p.person_id),
-            "identity_state": p.identity_state,
-            "distance_m": round(p.distance_m, 3) if p.distance_m is not None else None,
-            "held_objects": list(p.held_objects),
-            "facing_robot": p.facing_robot,
-            "lip_speaking": p.lip_speaking,
-            "is_waving": p.is_waving,
-            "liveness_ok": p.liveness_ok,
-        }
-        for p in snapshot.people
-    ]
-    return {
-        "type": "gaze_summary",
-        "robot_id": robot_id,
-        "frame_id": snapshot.frame.frame_id,
-        "source": source,
-        "gaze_target": attention.command.without_positions(),
-        "people_count": len(people_summary),
-        "people": people_summary,
-        "events": list(attention.events),
-    }
-
-
-def _parse_gaze_summary_hz(websocket: Any, default_hz: float = 2.0) -> float:
-    qparams = getattr(websocket, "query_params", None)
-    if qparams is None:
-        return default_hz
-    raw = qparams.get("gaze_summary_hz")
-    if raw is None:
-        return default_hz
-    try:
-        val = float(raw)
-        if not np.isfinite(val):
-            return default_hz
-        return max(0.0, min(30.0, val))
-    except (TypeError, ValueError):
-        return default_hz
-
-
 async def handle_brain_websocket(
     websocket: WebSocket,
     robot_id: str,
     mgr: SessionManager,
     *,
-    default_gaze_summary_hz: float = 2.0,
     send_timeout_s: float = WS_SEND_TIMEOUT_S,
 ) -> None:
     """Serve a dedicated bidirectional Brain channel ``WS /ws/v3/brain/{robot_id}``.
 
     Allows the LLM/Dialog Brain backend to connect independently of the embedded robot:
       - Uplink: ``asr``, ``directive``, ``get_state``, ``ping``
-      - Downlink: real-time ``vision_feedback`` (from scene_change/wave/expr/ASR/directive),
-        ``gaze_target`` for every frame, as on the robot channel, non-blocking change-driven +
-        rate-capped ``gaze_summary``, ``directive_result``,
-        ``asr_ack``, ``session_state``, ``pong``, ``error``.
+      - Downlink: ``vision_feedback`` for every look (scene change, wave, ASR, directive),
+        ``gaze_target`` for every frame, ``directive_result``, ``asr_ack``, ``session_state``,
+        ``pong``, ``error``.
     """
-    if not check_ws_auth(websocket, mgr.server_config.service.auth_token_env):
-        await websocket.close(code=4401, reason="unauthorized")
+    session = await _open_session(websocket, robot_id, mgr)
+    if session is None:
         return
-
-    rid = robot_id.strip()
-    if not rid:
-        await websocket.close(code=1008, reason="robot_id must be non-empty")
-        return
-
-    try:
-        session = mgr.get_or_create(rid)
-    except RuntimeError as exc:
-        await websocket.close(code=1013, reason=str(exc))
-        return
-
-    summary_hz = _parse_gaze_summary_hz(websocket, default_hz=default_gaze_summary_hz)
-    summary_interval_s = (1.0 / summary_hz) if summary_hz > 0.0 else float("inf")
+    rid = session.robot_id
 
     await websocket.accept()
     send_lock = asyncio.Lock()
@@ -605,8 +544,6 @@ async def handle_brain_websocket(
     # Only the newest frame waits here, so a slow link to the brain loses frames instead of delaying them
     latest_gaze_slot: dict[str, Any] = {"item": None}
     gaze_ready = asyncio.Event()
-    last_sent_sig: tuple[Any, ...] | None = None
-    last_sent_mono: float = 0.0
 
     def _remember_pushed(key: tuple[Any, ...]) -> None:
         if key in pushed_keys_set:
@@ -667,39 +604,13 @@ async def handle_brain_websocket(
         latest_gaze_slot["item"] = (snapshot, attention, source)
         gaze_ready.set()
 
-    async def gaze_summary_worker() -> None:
-        nonlocal last_sent_sig, last_sent_mono
+    async def gaze_worker() -> None:
         while not closed:
             await gaze_ready.wait()
-            while not closed:
-                item = latest_gaze_slot["item"]
-                if item is None:
-                    gaze_ready.clear()
-                    break
-                latest_gaze_slot["item"] = None
-                snap, attn, src = item
-                if session.sends_positions and not await safe_send(_positions_message(session, snap, attn, src)):
-                    break
-                cmd = attn.command
-                sig = (
-                    cmd.target_person_id,
-                    cmd.target_name,
-                    cmd.mode,
-                    cmd.state,
-                    len(snap.people),
-                    tuple(attn.events),
-                )
-                now = time.monotonic()
-                changed = (src == "directive") or (sig != last_sent_sig)
-                due = (now - last_sent_mono) >= summary_interval_s
-                if not changed and not due:
-                    continue
-                payload = _compact_gaze_summary(rid, snap, attn, source=src)
-                if await safe_send(payload):
-                    last_sent_sig = sig
-                    last_sent_mono = now
-                else:
-                    break
+            gaze_ready.clear()
+            item, latest_gaze_slot["item"] = latest_gaze_slot["item"], None
+            if item is not None:
+                await safe_send(_gaze_message(session, *item))
 
     def _validate_robot_id(payload_dict: dict[str, Any]) -> dict[str, Any]:
         out = dict(payload_dict)
@@ -757,7 +668,7 @@ async def handle_brain_websocket(
 
     session.add_feedback_listener(on_brain_feedback)
     session.add_gaze_listener(on_brain_gaze)
-    gaze_task = asyncio.create_task(gaze_summary_worker())
+    gaze_task = asyncio.create_task(gaze_worker())
 
     try:
         # Immediately push current session snapshot so newly connected Brain syncs state cleanly

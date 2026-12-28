@@ -103,13 +103,23 @@ class VisionDirective(WireModel):
 class PersonInFrame(WireModel):
     person_id: str
     name: str | None = None
+    label: str | None = None  # how descriptions refer to this person, e.g. "左边的人"
+    identity_state: Literal["identified", "pending", "unknown", "no_face"] = "unknown"
     face_box: PixelBox | None = None  # None while the face is not visible, e.g. turned away
     body_box: PixelBox | None = None
     distance_m: float | None = None
+    facing_robot: bool = False
+    lip_speaking: bool = False
+    is_waving: bool = False
+    held_objects: list[str] = Field(default_factory=list)
+    liveness_ok: bool = True  # False: a photo or a screen
 
 
 class GazeTargetCommand(WireModel):
-    """Per frame: everybody's position in the picture, and which of them the robot is following."""
+    """Per frame: who is in the picture, where, doing what, and which of them the robot is following.
+
+    It is the state of that one frame. Whoever misses a message loses nothing that the next one lacks.
+    """
 
     type: Literal["vision.gaze_target"] = "vision.gaze_target"
     schema_version: Literal[3] = 3
@@ -131,9 +141,9 @@ class GazeTargetCommand(WireModel):
     reason: str = ""
     request_id: str | None = None
 
-    def without_positions(self) -> dict[str, Any]:
-        """Whom V3 pays attention to and why, for everybody but the robot itself."""
-        return self.model_dump(exclude={"frame_width", "frame_height", "face_box", "body_box", "people"})
+    def without_positions(self) -> GazeTargetCommand:
+        nowhere = {"face_box": None, "body_box": None}
+        return self.model_copy(update={**nowhere, "people": [p.model_copy(update=nowhere) for p in self.people]})
 
 
 # =========================== OUT 2: Vision -> Brain =============================
