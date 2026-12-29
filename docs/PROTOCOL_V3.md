@@ -26,7 +26,7 @@
 
 - **坐标**：画面里的像素，左上角为原点，格式为 `{"x1", "y1", "x2", "y2"}`。对应的画面尺寸在同一条消息的 `frame_width` / `frame_height` 里，请按它换算，不要写死；双目时指左目画面。坐标只出现在 `gaze_target` 里，大脑和机器人收到的一样。V3 不输出转头角度。
 - **上传的角度**：`neck_yaw_deg`、`doa_deg` 以机器人正前方为 0°，**左正右负**；`neck_pitch_deg` **上正下负**。
-- **距离 `distance_m`**：沿相机光轴的深度，单位米。`depth_source` 说明来源：`stereo` 是双目深度，`mono_prior` 是单目按人体尺寸估计，`none` 表示没有距离。
+- **距离 `distance_m`**：沿相机光轴的深度，单位米。`depth_source` 说明来源：`stereo` 是双目深度，`mono_prior` 是单目按人体尺寸估计，`none` 表示没有距离。单目最大为 6，表示 6 米或更远。
 - **时间**：语音、指令和遥测都按到达 V3 的时刻计时，**各端时钟不需要同步**。请求里的 `ts_ms` 可以省略。
 - **`liveness_ok`**：`false` 表示判定为照片或屏幕。`true` 不等于检测通过，单目模式下始终为 `true`。
 
@@ -336,7 +336,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 
 | 事件 | 含义 |
 | :--- | :--- |
-| `person_entered` / `person_left` | 进入 / 离开 |
+| `person_entered` / `person_left` | 来到跟前（新出现，或者从远处走近）/ 离开 |
 | `person_passing:…:moving_left` | 快速走过，`moving_left` / `moving_right` 是画面里的方向 |
 | `speaker_changed` | 说话人变为此人 |
 | `person_waving` / `hand_raised` | 正在挥手 / 正举着手 |

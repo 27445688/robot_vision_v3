@@ -15,6 +15,7 @@ from vision_v3.contracts.messages import (
     VisionFeedback,
 )
 from vision_v3.core.types import Person3D, WorldSnapshot
+from vision_v3.perception.monocular import MAX_DISTANCE_M
 from vision_v3.semantic.annoyance import AnnoyanceCheck
 from vision_v3.semantic.decider import Decider, HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, bind_names, choose_marks, draw_marks, finish_text
@@ -196,11 +197,7 @@ class UnifiedSemanticService:
             desc_parts = []
             for m in marks:
                 p = snapshot.find_person(m.person_id)
-                if m.distance_m is not None:
-                    prefix = "约" if (p and p.depth_source == "mono_prior") else ""
-                    dist = f"{prefix}{m.distance_m:.2f}米"
-                else:
-                    dist = "未知距离"
+                dist = _how_far(p, digits=2) or "未知距离"
                 facing = "正看机器人" if (p and p.facing_robot) else "未正看"
                 face_vis = "" if _has_clear_face_for_emotion(p) else "，面部看不清"
                 motion = ""
@@ -459,11 +456,20 @@ class UnifiedSemanticService:
         )
 
 
+def _how_far(person: Person3D | None, *, digits: int) -> str:
+    if person is None or person.distance_m is None:
+        return ""
+    if person.depth_source != "mono_prior":
+        return f"{person.distance_m:.{digits}f}米"
+    if person.distance_m >= MAX_DISTANCE_M - 0.05:
+        return f"{MAX_DISTANCE_M:.0f}米以外"
+    return f"约{person.distance_m:.{digits}f}米"
+
+
 def _perception_fallback_summary(snapshot: WorldSnapshot, labels: dict[str, str]) -> str:
     if not snapshot.people:
         return "当前画面中无人。"
     parts: list[str] = []
     for p in snapshot.people[:4]:
-        dist = f"约{p.distance_m:.1f}米" if p.distance_m is not None else ""
-        parts.append(f"{labels.get(p.person_id, '一个人')}{dist}")
+        parts.append(f"{labels.get(p.person_id, '一个人')}{_how_far(p, digits=1)}")
     return f"画面中有{len(snapshot.people)}人：" + "、".join(parts) + "。"

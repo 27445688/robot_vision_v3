@@ -24,7 +24,7 @@ from vision_v3.inference.backends import DetPoseRawOutput, FakeDetPoseBackend, R
 from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.semantic.decider import HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, _draw_marks_pil, bind_names, choose_marks
-from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService
+from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService, _how_far
 from vision_v3.semantic.trigger import SemanticTriggerPolicy
 from vision_v3.semantic.vlm_client import FakeVlmClient
 from vision_v3.session.manager import SessionManager
@@ -113,6 +113,29 @@ def test_set_of_mark_hides_names_from_vlm_and_binds_locally_with_fallback() -> N
     fb_deg = asyncio.run(failing_svc.analyze(snap, att, trigger="asr", calibration=cal, asr=asr))
     assert "张三" in fb_deg.scene_summary
     assert fb_deg.utterance_id == "utt_42"
+
+    # Six metres is the most a single camera reports, and means at least that
+    people = []
+    for i, (z_m, source) in enumerate(((1.25, "mono_prior"), (6.0, "mono_prior"), (1.25, "stereo"), (None, "none"))):
+        person = Person3D(person_id=f"person_{i}", body_track_id=i, body_box=None, confidence=0.9, depth_source=source)
+        person.position_3d = Vec3(0.0, 0.0, z_m) if z_m is not None else None
+        people.append(person)
+    assert [_how_far(person, digits=2) for person in people] == ["约1.25米", "6米以外", "1.25米", ""]
+
+    # A bare 人 is left without meaning when its number goes; "有人" and "坐着的人" are not
+    crowd = [
+        Mark(1, "person_1", None, Box(0, 0, 100, 200), "画面左边"),
+        Mark(2, "person_4", None, Box(500, 0, 560, 90), "画面中间", place="中间第一个人"),
+        Mark(3, "person_2", None, Box(620, 0, 680, 90), "画面中间", place="中间第二个人"),
+        Mark(4, "person_9", "小明", Box(900, 0, 1000, 300), "画面右边"),
+    ]
+    for said, read in {
+        "工位处可见人【2】和人【3】坐在电脑前。": "工位处可见中间第一个人和中间第二个人坐在电脑前。",
+        "人【1】正低头，看着人【3】。": "左边的人正低头，看着中间第二个人。",
+        "有人【2】在说话，坐着的人【3】在听。": "有人在说话，坐着的人在听。",
+        "左边的人【1】正在和人【4】交谈。": "左边的人正在和人（小明）交谈。",
+    }.items():
+        assert bind_names(said, crowd)[0] == read
 
     # Direct unit test of choose_marks + bind_names drops unknown/repeated tags
     marks = choose_marks(snap.people, 640, 480)

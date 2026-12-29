@@ -88,6 +88,83 @@ def test_flat_screen_spoof_face_cannot_steal_gaze() -> None:
     assert dec.command.target_person_id == "person_2"
 
 
+def _sees(engine: MultiPersonAttentionEngine, frame: int, *people: Person3D):
+    """One frame at 10 frames per second."""
+    snapshot = _snap(10_000 + 100 * frame, list(people), frame_id=frame)
+    return engine.step(snapshot, calibration=HostCalibrationConfig())
+
+
+def test_people_at_the_back_of_the_room_are_left_alone() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    for frame in range(100):  # so small that they are found on some frames only
+        found = [_person(f"person_{i}", z_m=6.0) for i in range(1, 4) if (frame // 7 + i) % 3]
+        seen = _sees(engine, frame, *found)
+        assert (seen.command.target_person_id, seen.command.state, seen.events) == (None, "idle", [])
+
+
+def test_somebody_at_the_limit_does_not_come_and_go() -> None:
+    wavering = [3.4, 3.7, 4.0, 3.6, 3.3, 3.9, 4.1, 3.5]
+    for first_m, target in ((3.4, "person_1"), (3.8, None)):  # stays on the side where they were first
+        engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+        frames = [_sees(engine, frame, _person("person_1", z_m=([first_m] + wavering * 5)[frame])) for frame in range(40)]
+        assert {f.command.target_person_id for f in frames} == {target}
+        assert sum(len(f.events) for f in frames) == (1 if target else 0)
+
+    # Sat there all along and suddenly measures as near: that is not somebody coming in
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    distances = [5.0] * 40 + [2.6] * 20 + [5.0] * 20 + [2.6] * 20
+    events = [e for frame, z_m in enumerate(distances) for e in _sees(engine, frame, _person("person_1", z_m=z_m)).events]
+    assert "person_entered:person_1" not in events
+
+
+def test_whoever_comes_in_or_comes_closer_is_announced() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+
+    def walk(start: int, distances: list[float]) -> list[str]:
+        events = []
+        for frame, z_m in enumerate(distances, start):
+            person = _person("person_1", z_m=z_m)
+            person.body_box = Box(300, 100, 300 + 400 / z_m, 100 + 600 / z_m)
+            events += [event.split(":")[0] for event in _sees(engine, frame, person).events]
+        return events
+
+    closer = [5.5 - 0.1 * i for i in range(41)]
+    assert walk(0, [5.5] * 50) == []  # at the other end of the room
+    assert walk(50, closer) == ["person_entered"]
+    assert walk(91, closer[::-1] + [5.5] * 30) == ["person_left"]
+    assert walk(162, closer) == ["person_entered"]  # and back again
+
+    # Near from the start: walks off to the other end of the room and comes back
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    assert walk(0, [1.5] * 50) == ["person_entered"]
+    assert walk(50, closer[::-1] + [5.5] * 30) == ["person_left"]
+    assert walk(121, closer) == ["person_entered"]
+
+    # Leaves the picture and returns to the same seat
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    assert walk(0, [1.5] * 50) == ["person_entered"]
+    assert [event for frame in range(50, 70) for event in _sees(engine, frame).events] == ["person_left:person_1"]
+    assert walk(70, [1.5] * 5) == ["person_entered"]
+
+
+def test_a_wave_and_somebody_hurrying_past_count_at_any_distance() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    near, far = _person("person_1", z_m=1.0), _person("person_2", z_m=5.5)
+    assert _sees(engine, 0, near, far).command.target_person_id == "person_1"
+    far.gestures = ["waving"]
+    waved = _sees(engine, 1, near, far)
+    assert (waved.command.target_person_id, waved.command.mode, waved.events) == ("person_2", "wave", ["person_waving:person_2"])
+    far.gestures = []
+    assert _sees(engine, 10, near, far).command.target_person_id == "person_2"
+    assert _sees(engine, 40, near, far).command.target_person_id == "person_1"
+
+    far.motion_state = "moving_left"
+    events = [e for frame in range(41, 60) for e in _sees(engine, frame, near, far).events]
+    assert events == ["person_passing:person_2:moving_left"]
+    far.held_objects, far.gestures = ["cup"], ["hand_raised"]  # what somebody over there holds is of no interest
+    assert [e for frame in range(60, 80) for e in _sees(engine, frame, near, far).events] == []
+
+
 def test_everybody_in_the_frame_is_described_and_not_only_the_target() -> None:
     engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
     guest = _person("person_1", name="小明", z_m=0.8, lip_speaking=True)

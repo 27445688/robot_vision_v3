@@ -20,6 +20,8 @@ from vision_v3.config import MonocularThresholds, StereoCameraProfile
 from vision_v3.core.types import Box, Detection3D, Person3D
 from vision_v3.perception.stereo import scaled_intrinsics
 
+MAX_DISTANCE_M = 6.0  # whoever is further away is reported as this far
+
 NON_HOLDABLE_OBJECT_LABELS: frozenset[str] = frozenset(
     {
         "dining table",
@@ -58,7 +60,10 @@ def estimate_person_distance_mono(
     frame_height: int,
     thresholds: MonocularThresholds | None = None,
 ) -> float | None:
-    """Estimate camera-to-person metric depth (meters) from RTMW-133 biometric priors."""
+    """Estimate camera-to-person metric depth (meters) from RTMW-133 biometric priors.
+
+    Somebody too small to be measured is far away. Only without any box is there no distance.
+    """
     cfg = thresholds or MonocularThresholds()
     if not cfg.enabled:
         return None
@@ -67,6 +72,10 @@ def estimate_person_distance_mono(
     yaw_cos = max(0.50, math.cos(math.radians(min(60.0, yaw_deg))))
     is_profile = yaw_deg > 35.0
 
+    box = person.body_box if person.body_box is not None and person.body_box.is_valid() else None
+    z_box = fx * 0.42 / max(1.0, box.width) if box is not None else 0.0
+    # A cue that puts somebody far away is right unless their body is much too large for that
+    limit_m = max(MAX_DISTANCE_M, 3.0 * z_box)
     estimates: list[tuple[float, float]] = []  # (z_m, weight)
 
     if person.keypoints is not None:
@@ -78,7 +87,7 @@ def estimate_person_distance_mono(
             eye_px = _dist_px(f68[36, :2], f68[45, :2])
             if eye_px >= 6.0:
                 z_eye = (fx * cfg.eye_outer_span_m * yaw_cos) / eye_px
-                if 0.20 <= z_eye <= 6.0:
+                if 0.20 <= z_eye <= limit_m:
                     estimates.append((z_eye, 0.50))
 
         # Cue 2: Eyebrow midpoint (19, 24) to chin (8) vertical face height (~13.5 cm), yaw-invariant!
@@ -88,7 +97,7 @@ def estimate_person_distance_mono(
             face_h_px = _dist_px(brow_mid, f68[8, :2])
             if face_h_px >= 8.0:
                 z_face_h = (fy * cfg.face_height_m) / face_h_px
-                if 0.20 <= z_face_h <= 6.0:
+                if 0.20 <= z_face_h <= limit_m:
                     estimates.append((z_face_h, 0.55 if is_profile else 0.35))
 
         # Cue 3: Shoulder span (body[5] to body[6] ~ 38 cm), yaw-compensated for side/seated profiles
@@ -96,7 +105,7 @@ def estimate_person_distance_mono(
             sh_px = _dist_px(body[5, :2], body[6, :2])
             if sh_px >= 14.0:
                 z_sh = (fx * cfg.shoulder_width_m * yaw_cos) / sh_px
-                if 0.25 <= z_sh <= 6.0:
+                if 0.25 <= z_sh <= limit_m:
                     estimates.append((z_sh, 0.14 if is_profile else 0.25))
 
     # Cue 4: Vertical face bounding-box height (~18.0 cm, yaw-invariant!) as strong profile/fallback cue
@@ -104,17 +113,12 @@ def estimate_person_distance_mono(
         fh_px = person.face.box.height
         if fh_px >= 12.0:
             z_fh = (fy * 0.180) / fh_px
-            if 0.20 <= z_fh <= 6.0 and (not estimates or is_profile):
+            if 0.20 <= z_fh <= limit_m and (not estimates or is_profile):
                 estimates.append((z_fh, 0.35 if is_profile else 0.25))
 
     # Cue 5: Conservative seated/upper-body bbox width fallback when all face & shoulder landmarks are occluded
-    if not estimates and person.body_box is not None and person.body_box.is_valid():
-        bw = person.body_box.width
-        bh = person.body_box.height
-        if bw >= 24.0 and bh >= 32.0:
-            z_box = (fx * 0.42 * yaw_cos) / bw
-            if 0.35 <= z_box <= 6.0:
-                estimates.append((z_box, 0.15))
+    if not estimates and box is not None:
+        estimates.append((max(0.35, z_box * yaw_cos), 0.15))
 
     if not estimates:
         return None
@@ -128,7 +132,7 @@ def estimate_person_distance_mono(
 
     total_w = sum(w for _, w in estimates)
     z_est = sum(z * w for z, w in estimates) / max(total_w, 1e-6)
-    return round(max(0.25, min(6.0, float(z_est))), 3)
+    return round(max(0.25, min(MAX_DISTANCE_M, float(z_est))), 3)
 
 
 class MonoDistanceSmoother:

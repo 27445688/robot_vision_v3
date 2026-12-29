@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from vision_v3.config import HostCalibrationConfig, RobotProfile
+from vision_v3.config import HostCalibrationConfig, RobotProfile, StereoThresholds
 from vision_v3.contracts.messages import (
     AsrEvent,
     EmbeddedTelemetry,
@@ -22,6 +22,12 @@ from vision_v3.contracts.messages import (
 )
 from vision_v3.core.types import Person3D, WorldSnapshot
 from vision_v3.semantic.marks import choose_marks
+
+
+REACH_MARGIN = 1.2  # how far past the limit somebody has to be before they count as having come or gone
+ARRIVAL_MS = 3000  # whoever has been in the picture for longer has not just come in ...
+ARRIVAL_GROWTH = 1.25  # ... unless they have come closer, and take up this much more of its width and height
+PASSING_MIN_HEIGHT_PX = 120.0
 
 
 def angle_diff_deg(a: float, b: float) -> float:
@@ -34,6 +40,20 @@ class _ActiveDirective:
     target_name: str | None
     target_person_id: str | None
     expires_at_ms: int
+
+
+@dataclass(slots=True)
+class _InPicture:
+    """Somebody who is to be seen, near or not."""
+
+    since_ms: int
+    last_ms: int
+    in_reach: bool
+    size_px: float  # when they appeared, or were last found to be out of reach
+
+
+def _size_px(person: Person3D) -> float:
+    return (person.body_box.width * person.body_box.height) ** 0.5 if person.body_box is not None else 0.0
 
 
 @dataclass(slots=True)
@@ -66,6 +86,7 @@ class MultiPersonAttentionEngine:
         self._last_glance_ms: int = 0
         self._challenger_id: str | None = None
         self._challenger_since_ms: int = 0
+        self._in_picture: dict[str, _InPicture] = {}
         self._known_people: set[str] = set()
         self._person_last_seen_ms: dict[str, int] = {}
         self._pending_entry_streak: dict[str, int] = {}
@@ -190,8 +211,38 @@ class MultiPersonAttentionEngine:
         ambient_score = min(1.0, 0.48 * dist_score + 0.44 * facing_score + continuity)
         return round(speaker_score, 4), round(ambient_score, 4)
 
+    def _people_in_reach(
+        self, visible: list[Person3D], st: StereoThresholds, *, now_ms: int, forget_ms: int
+    ) -> list[Person3D]:
+        """Who is near enough to talk with.
+
+        Measured distances waver. Whoever is at the limit stays on the side they were on until they are
+        clearly past it, instead of coming and going all the time.
+        """
+        known = {pid: s for pid, s in self._in_picture.items() if abs(now_ms - s.last_ms) <= forget_ms}
+        for p in visible:
+            state = known.get(p.person_id)
+            limit = st.near_field_max_m
+            if state is not None:
+                limit *= REACH_MARGIN if state.in_reach else 1.0 / REACH_MARGIN
+            in_reach = p.distance_m is None or st.near_field_min_m <= p.distance_m <= limit
+            if state is None:
+                known[p.person_id] = _InPicture(now_ms, now_ms, in_reach, _size_px(p))
+                continue
+            if state.in_reach and not in_reach:
+                state.size_px = _size_px(p)
+            state.in_reach, state.last_ms = in_reach, now_ms
+        self._in_picture = known
+        return [p for p in visible if known[p.person_id].in_reach]
+
+    def _has_just_come(self, person: Person3D, now_ms: int) -> bool:
+        """Not somebody who has been sitting there all along and only now measures as near."""
+        state = self._in_picture[person.person_id]
+        return now_ms - state.since_ms <= ARRIVAL_MS or _size_px(person) >= ARRIVAL_GROWTH * state.size_px
+
     def _detect_events(
         self,
+        visible: list[Person3D],
         valid_people: list[Person3D],
         active_speaker: Person3D | None,
         calibration: HostCalibrationConfig,
@@ -228,6 +279,8 @@ class MultiPersonAttentionEngine:
                 self._pending_entry_streak.pop(pid, None)
                 self._known_people.add(pid)
                 self._person_last_seen_ms[pid] = now_ms
+                if not self._has_just_come(p, now_ms):
+                    continue
                 events.append(f"person_entered:{pid}")
                 if p.distance_m is None or p.distance_m <= calibration.stereo.engaged_zone_m:
                     newcomers.append(p)
@@ -253,21 +306,24 @@ class MultiPersonAttentionEngine:
             events.append(f"person_left:{pid}")
 
         # Rising-edge debounced hand_raised & person_passing + cooldown
+        visible_ids = {p.person_id for p in visible}
         for pid in list(self._hand_raised_streak.keys()):
             if pid not in current_ids:
                 self._hand_raised_streak.pop(pid, None)
                 self._hand_raised_active.discard(pid)
         for pid in list(self._passing_streak.keys()):
-            if pid not in current_ids:
+            if pid not in visible_ids:
                 self._passing_streak.pop(pid, None)
                 self._passing_active.discard(pid)
 
-        for p in valid_people:
+        # Waving and hurrying past count at any distance, the rest only from people in reach
+        for p in visible:
+            in_reach = p.person_id in current_ids
             if p.is_waving:
                 events.append(f"person_waving:{p.person_id}")
                 self._hand_raised_streak[p.person_id] = 0
                 self._hand_raised_active.discard(p.person_id)
-            elif "hand_raised" in p.gestures:
+            elif in_reach and "hand_raised" in p.gestures:
                 streak = self._hand_raised_streak.get(p.person_id, 0) + 1
                 self._hand_raised_streak[p.person_id] = streak
                 if streak >= att.hand_raised_confirm_frames and p.person_id not in self._hand_raised_active:
@@ -281,7 +337,7 @@ class MultiPersonAttentionEngine:
                 self._hand_raised_active.discard(p.person_id)
 
             if p.motion_state in ("moving_left", "moving_right") and (
-                p.body_box is None or p.body_box.height >= 120.0
+                p.body_box is None or p.body_box.height >= PASSING_MIN_HEIGHT_PX
             ):
                 p_streak = self._passing_streak.get(p.person_id, 0) + 1
                 self._passing_streak[p.person_id] = p_streak
@@ -295,10 +351,10 @@ class MultiPersonAttentionEngine:
                 self._passing_streak[p.person_id] = 0
                 self._passing_active.discard(p.person_id)
 
-            if p.expression_changed:
+            if in_reach and p.expression_changed:
                 hint = (p.facial_cue.cue_hint if p.facial_cue else None) or "shift"
                 events.append(f"expression_changed:{p.person_id}:{hint}")
-            if p.held_objects:
+            if in_reach and p.held_objects:
                 events.append(f"object_presented:{p.person_id}:{p.held_objects[0]}")
 
         spk_id = active_speaker.person_id if active_speaker else None
@@ -324,13 +380,8 @@ class MultiPersonAttentionEngine:
         st = calibration.stereo
         att = calibration.attention
 
-        # Filter to live (anti-spoofed) people inside desktop near-field bounds
-        valid_people = [
-            p
-            for p in snapshot.people
-            if p.liveness_ok
-            and (p.distance_m is None or (st.near_field_min_m <= p.distance_m <= st.near_field_max_m))
-        ]
+        visible = [p for p in snapshot.people if p.liveness_ok]
+        valid_people = self._people_in_reach(visible, st, now_ms=now_ms, forget_ms=att.person_left_grace_ms)
 
         # Check explicit ASR name-based directive ("看张三") if no explicit HTTP directive active
         if self._directive is not None and now_ms >= self._directive.expires_at_ms:
@@ -359,6 +410,7 @@ class MultiPersonAttentionEngine:
         newcomers: list[Person3D] = []
         if detect_events:
             events, newcomers = self._detect_events(
+                visible,
                 valid_people,
                 active_speaker,
                 calibration,
@@ -407,7 +459,7 @@ class MultiPersonAttentionEngine:
 
         # State 3: WAVE_GREET (prioritize the specific waving person over silent dwell/newcomer/ambient!)
         if mode == "idle":
-            wavers = [p for p in valid_people if p.is_waving]
+            wavers = [p for p in visible if p.is_waving]  # calling somebody over is meant for a distance
             fresh_wavers = [
                 p
                 for p in wavers
@@ -431,7 +483,7 @@ class MultiPersonAttentionEngine:
                 state = "tracking"
                 reason = "wave_greet_priority"
             elif self._wave_target_id is not None and now_ms <= self._wave_until_ms:
-                held_waver = next((p for p in valid_people if p.person_id == self._wave_target_id), None)
+                held_waver = next((p for p in visible if p.person_id == self._wave_target_id), None)
                 if held_waver is not None:
                     chosen = held_waver
                     mode = "wave"

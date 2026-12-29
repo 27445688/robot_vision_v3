@@ -34,6 +34,11 @@ _PLACE_ONLY = re.compile(
 )
 _CLAUSE_START = frozenset("，。；：、！？,.;:!? \n（(【[】]")
 _CONNECTORS = frozenset("和与跟及同对向朝给把被让由从比看着到见是有为了在近而")  # "看着【1】": the tag is the object
+# "可见人【1】和人【2】": a bare 人 says nothing once the number is gone, but "有人【1】" and "坐着的人【1】" do
+_BARE_PERSON = re.compile(
+    r"(?:^|(?<=[" + re.escape("".join(sorted(_CLAUSE_START | (_CONNECTORS - {"有", "了"})))) + r"]))"
+    r"人(?=\s*[【\[〔［]\s*P?(\d{1,2})\s*[】\]〕］])"
+)
 # "两个人【1】【2】": one noun for several tags
 _TAG_GROUP = re.compile(r"(?<=[人们])(?:[【\[〔［]\s*P?\d{1,2}\s*[】\]〕］][、和与及]?){2,}(?<![、和与及])")
 
@@ -234,7 +239,12 @@ def bind_names(text: str, marks: list[Mark]) -> tuple[str, set[int]]:
         understood = bracketed and not first and mentioned == {num}
         return _refer_to(mark, match.string[: match.start()], understood=understood)
 
-    bound = _TAG.sub(replace, _TAG_GROUP.sub(replace_group, text or ""))
+    def without_bare_noun(match: re.Match[str]) -> str:
+        mark = by_number.get(int(match.group(1)))
+        return "" if mark is not None and not mark.name else match.group(0)
+
+    bound = _BARE_PERSON.sub(without_bare_noun, text or "")
+    bound = _TAG.sub(replace, _TAG_GROUP.sub(replace_group, bound))
     return bound, {num for num in mentioned if by_number[num].name}
 
 

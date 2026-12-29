@@ -10,6 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from benchmarks.replay_video import run_video_replay
 from vision_v3.config import (
@@ -199,6 +200,40 @@ def test_monocular_distance_prior_and_ema_smoother() -> None:
     assert 1.15 <= v2 <= 1.20
     smoother.prune(set())
     assert smoother.update("p1", 2.00, alpha=0.35) == 2.0
+
+
+def test_somebody_far_away_measures_as_far_and_not_as_unknown_or_near() -> None:
+    def measure(box: Box, *, face_px: float = 0.0, shoulders_px: float = 0.0, yaw_deg: float = 60.0) -> float | None:
+        points = np.zeros((133, 3), np.float32)
+        if face_px:
+            points[23 + 8] = (box.x1 + 20, box.y1 + 10 + face_px, 0.8)  # chin
+            points[[23 + 19, 23 + 24]] = (box.x1 + 20, box.y1 + 10, 0.8)  # eyebrows
+        if shoulders_px:
+            points[5] = (box.x1 + 10, box.y1 + 40, 0.8)
+            points[6] = (box.x1 + 10 + shoulders_px, box.y1 + 40, 0.8)
+        person = Person3D(
+            person_id="p",
+            body_track_id=None,
+            body_box=box,
+            confidence=0.8,
+            keypoints=Keypoints133(points),
+            head_pose=HeadPose(yaw_deg, 0.0, 0.0, False, 0.8),
+        )
+        return estimate_person_distance_mono(person, StereoCameraProfile(), frame_width=1280, frame_height=720)
+
+    # As seen in an office. At the back of the room: a head behind a screen, somebody at a desk
+    assert measure(Box(467, 165, 494, 196)) == 6.0
+    assert measure(Box(580, 210, 624, 298), face_px=11, shoulders_px=20) == 6.0
+    # Somebody at the next desk, side-on. The face says 5.6 to 6.2 m, the foreshortened shoulders 2.5 m
+    side_on = [measure(Box(340, 175, 420, 291), face_px=face_px, shoulders_px=73) for face_px in (23.0, 22.0, 21.0)]
+    assert all(z is not None and 4.8 <= z <= 6.0 for z in side_on) and max(side_on) - min(side_on) < 0.7
+    # Somebody walking past: the face says 7.6 m, the shoulders 2.6 m
+    assert measure(Box(706, 210, 821, 422), face_px=17, shoulders_px=70) >= 5.0
+
+    # Close by, a cue that says far away is wrong: here the shoulders are seen almost edge-on
+    assert measure(Box(300, 60, 700, 700), shoulders_px=25, yaw_deg=0.0) == pytest.approx(1.0, abs=0.05)
+    assert measure(Box(300, 60, 700, 700), face_px=125, shoulders_px=25, yaw_deg=0.0) == pytest.approx(1.04, abs=0.05)
+    assert measure(Box(500, 100, 750, 700), shoulders_px=40, yaw_deg=0.0) == pytest.approx(1.6, abs=0.1)
 
 
 def test_monocular_held_object_association_excludes_furniture() -> None:
