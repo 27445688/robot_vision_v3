@@ -7,10 +7,13 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from vision_v3.config import GalleryConfig, ServerConfig, ServiceConfig
 from vision_v3.core.clock import ClockRecorder, PipelineSpan
 from vision_v3.core.frame_ring import FrameRing
 from vision_v3.core.types import StereoFrame, WorldSnapshot
+from vision_v3.session.manager import SessionManager
 
 
 def _make_snapshot(frame_id: int, arrived_ms: int, *, head_moving: bool = False) -> WorldSnapshot:
@@ -46,6 +49,42 @@ def test_clock_recorder_persists_jsonl_and_percentiles(tmp_path: Path) -> None:
     lines = log_file.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 10
     assert json.loads(lines[-1])["frame_id"] == 10
+
+
+def test_clock_log_stays_below_its_limit_and_keeps_the_newest_lines(tmp_path: Path) -> None:
+    log_file = tmp_path / "clock.jsonl"
+    recorder = ClockRecorder(log_file, max_log_mb=0.004)
+    for frame_id in range(200):  # about ten times as much as fits
+        recorder.commit(PipelineSpan("robot_a", frame_id))
+        files = sorted(tmp_path.iterdir())
+        assert sum(f.stat().st_size for f in files) <= 4000 + 200  # one line more at most
+    assert [f.name for f in files] == ["clock.jsonl", "clock.jsonl.1"]
+    lines = (files[1].read_text(encoding="utf-8") + files[0].read_text(encoding="utf-8")).splitlines()
+    kept = [json.loads(line)["frame_id"] for line in lines]
+    assert kept == list(range(kept[0], 200)) and len(kept) >= 10  # without a gap
+
+    service = ServiceConfig(clock_log_path=str(tmp_path / "other.jsonl"), clock_log_max_mb=3)
+    manager = SessionManager(ServerConfig(service=service, gallery=GalleryConfig(path=str(tmp_path / "faces"))))
+    assert manager.clock_recorder._max_log_bytes == 3_000_000
+    manager.close()
+
+
+def test_a_log_that_cannot_be_written_does_not_stop_the_frame(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = ClockRecorder(tmp_path / "clock.jsonl")
+    (tmp_path / "clock.jsonl").mkdir()  # as good as a full disk
+    for frame_id in range(3):
+        assert recorder.commit(PipelineSpan("robot_a", frame_id))["frame_id"] == frame_id
+    assert recorder.summary()["total_ms"]["count"] == 3
+    assert caplog.text.count("cannot write") == 1  # said once, not for every frame
+    (tmp_path / "clock.jsonl").rmdir()
+    recorder.commit(PipelineSpan("robot_a", 3))
+    assert json.loads((tmp_path / "clock.jsonl").read_text(encoding="utf-8"))["frame_id"] == 3
+    (tmp_path / "clock.jsonl").unlink()
+    (tmp_path / "clock.jsonl").mkdir()
+    recorder.commit(PipelineSpan("robot_a", 4))
+    assert caplog.text.count("cannot write") == 2  # it had worked in between, so this is news
 
 
 def test_frame_ring_keeps_ten_seconds_thinned_but_always_the_newest() -> None:

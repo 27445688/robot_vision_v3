@@ -46,7 +46,10 @@ class SessionManager:
             model=self.gpu_pool.config.face_reid.recognition_model,
             embed=self.gpu_pool.face_reid_backend.embed_crop,
         )
-        self.clock_recorder = clock_recorder or ClockRecorder(self.server_config.service.clock_log_path)
+        service = self.server_config.service
+        self.clock_recorder = clock_recorder or ClockRecorder(
+            service.clock_log_path, max_log_mb=service.clock_log_max_mb
+        )
         self.compat_adapter = (
             LegacyV2CompatAdapter(self.server_config.compat_v2)
             if self.server_config.compat_v2.enabled

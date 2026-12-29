@@ -685,11 +685,8 @@ class RobotSession:
         )
         exchange = [now_ms, question, ""]
         self._exchanges.append(exchange)
-        newest = self.frame_ring.latest()
-        frame_now_ms = newest.frame.device_ts_ms if newest is not None else 0
         self.trigger_policy.question_asked(
-            frame_now_ms,
-            interrupted_background=self._looks.busy and not self._looks.answering,
+            interrupted_background=self._looks.busy and not self._looks.answering
         )
 
         async def look() -> VisionFeedback:
@@ -698,7 +695,8 @@ class RobotSession:
                 view = await self._still_view_after(taken_after_ms)
             if view is None:
                 return self._no_frame_feedback(source, asr, directive)
-            self.trigger_policy.shown_to_model(view.attention.events, frame_now_ms)
+            newest = self.frame_ring.latest() or view  # only now: the camera may just have come back
+            self.trigger_policy.shown_to_model(view.attention.events, newest.frame.device_ts_ms)
             return await self._look(
                 view, trigger=source, asr=asr, directive=directive, speaker=speaker, previous=previous
             )

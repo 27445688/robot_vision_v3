@@ -23,7 +23,7 @@ annie-b 的板子 ──视频──▶ LiveKit 的房间 annie-b ◀── V3 �
 
 | 项 | 要求 |
 | :--- | :--- |
-| 分辨率 | 1280×720，横向，不要镜像 |
+| 分辨率 | 1280×720，横向，不要镜像。摄像头不是 16:9 时保持原比例，不要拉伸，否则距离和认人都会出错 |
 | 帧率 | 15 帧/秒。V3 默认最多取 15，更高只是浪费带宽 |
 | 编码 | H.264 或 VP8。H.264 不要用 B 帧 |
 | 码率 | 上限 1.5–2 Mbps，由 SDK 按网络自动降低 |
@@ -47,7 +47,7 @@ pip install -e ".[live,vision]"
 python -m edge_sender.livekit_camera --url ws://地址:7880 --token 令牌 --camera-index 0
 ```
 
-`--camera-index` 可以填摄像头编号、设备路径，或者一个视频文件。
+`--camera-index` 可以填摄像头编号、设备路径，或者一个视频文件。画面保持原比例，超过 1280×720 才缩小。
 
 推上之后，请部署 V3 的人查看 `GET /api/v3/metrics`，`live_cameras` 里这台机器人的 `state` 应为 `streaming`。
 

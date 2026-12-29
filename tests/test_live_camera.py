@@ -8,18 +8,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import timedelta
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import cv2
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
-from starlette.testclient import WebSocketDenialResponse
 
-from edge_sender import livekit_camera as pusher
 from edge_sender.ws_client import pack_bgr_frame_to_ws_binary
 from test_websocket_gateway import _InMemoryWebSocket
 from vision_v3.config import (
@@ -306,23 +303,44 @@ def test_every_robot_has_a_room_of_its_own_and_a_token_for_nothing_else(
         RobotRegistryConfig(robots={"annie-b ": RobotProfile()})
 
 
+def _answers(app: Any, path: str, body: dict[str, Any] | None = None, **scope: Any) -> list[dict[str, Any]]:
+    """What the app itself sends for one HTTP request or WebSocket handshake; needs no client library."""
+    if path.startswith("/ws/"):
+        kind, incoming = "websocket", [{"type": "websocket.connect"}, {"type": "websocket.disconnect", "code": 1000}]
+    else:
+        kind, incoming = "http", [{"type": "http.request", "body": json.dumps(body).encode()}]
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return incoming.pop(0) if incoming else {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/json")]
+    request = {"type": kind, "path": path, "query_string": b"", "headers": headers, "extensions": {}}
+    asyncio.run(app({**request, "method": "GET" if body is None else "POST", **scope}, receive, send))
+    return sent
+
+
 def test_a_name_that_is_not_registered_is_refused_at_once(manager: SessionManager) -> None:
-    client = TestClient(create_app(manager))
+    app = create_app(manager)
+    detail = "robot 'anie-a' is not registered"
     for channel in ("brain", "robot"):
-        with pytest.raises(WebSocketDenialResponse) as refused, client.websocket_connect(f"/ws/v3/{channel}/anie-a"):
-            pass
-        assert (refused.value.status_code, refused.value.json()) == (
-            404,
-            {"detail": "robot 'anie-a' is not registered"},
-        )
+        path = f"/ws/v3/{channel}/anie-a"
+        head, content = _answers(app, path, extensions={"websocket.http.response": {}})
+        assert (head["type"], head["status"]) == ("websocket.http.response.start", 404)
+        assert json.loads(content["body"]) == {"detail": detail}
+        # A server that cannot answer a handshake refuses it all the same
+        assert _answers(app, path) == [{"type": "websocket.close", "code": 4404, "reason": detail}]
     asr = {"robot_id": "anie-a", "utterance_id": "1", "text": "你看我手里是什么"}
-    assert client.post("/api/v3/brain/asr", json=asr).status_code == 404
-    assert client.get("/api/v3/sessions/anie-a").status_code == 404
+    assert _answers(app, "/api/v3/brain/asr", asr)[0]["status"] == 404
+    assert _answers(app, "/api/v3/sessions/anie-a")[0]["status"] == 404
     assert manager.list_sessions() == []
 
     for robot in ("annie-a", "pushes-its-own-frames"):
-        with client.websocket_connect(f"/ws/v3/brain/{robot}") as brain:
-            assert brain.receive_json()["robot_id"] == robot
+        accepted, first = _answers(app, f"/ws/v3/brain/{robot}")
+        assert accepted["type"] == "websocket.accept" and json.loads(first["text"])["robot_id"] == robot
     nobody_uses_livekit = RobotRegistryConfig(robots={"robot_a": RobotProfile()})
     assert nobody_uses_livekit.knows("any-name")  # the robots bring their own pictures
 
@@ -581,10 +599,13 @@ def test_robot_that_pushes_its_frames_gets_descriptions_but_no_positions_while_o
 def test_video_file_can_stand_in_for_the_camera_until_another_board_takes_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    cv2 = pytest.importorskip("cv2")
+    from edge_sender import livekit_camera as pusher
+
     video = tmp_path / "room.avi"
-    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 100.0, (320, 240))
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 100.0, (640, 480))
     for level in (40, 220):  # two frames, a dark one and a bright one
-        writer.write(np.full((240, 320, 3), level, np.uint8))
+        writer.write(np.full((480, 640, 3), level, np.uint8))
     writer.release()
 
     connections: list[Any] = []
@@ -613,10 +634,10 @@ def test_video_file_can_stand_in_for_the_camera_until_another_board_takes_over(
 
     class VideoSource:
         def __init__(self, width: int, height: int) -> None:
-            assert (width, height) == (640, 360)
+            assert (width, height) == (480, 360)  # 4:3 like the file, and not stretched to 640x360
 
         def capture_frame(self, frame: tuple[int, int, str, bytes]) -> None:
-            assert frame[:3] == (640, 360, "rgb24") and len(frame[3]) == 640 * 360 * 3
+            assert frame[:3] == (480, 360, "rgb24") and len(frame[3]) == 480 * 360 * 3
             shown.append(frame[3][0])
             if len(shown) == 5:
                 connections[0].disconnected(7)

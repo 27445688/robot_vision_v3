@@ -156,7 +156,10 @@ async def _open_session(websocket: WebSocket, robot_id: str, mgr: SessionManager
         try:
             return mgr.get_or_create(robot_id)
         except UnknownRobotError as exc:  # accepting it would leave a mistyped name without a picture forever
-            await websocket.send_denial_response(JSONResponse({"detail": str(exc)}, status_code=404))
+            if "websocket.http.response" in websocket.scope.get("extensions", {}):
+                await websocket.send_denial_response(JSONResponse({"detail": str(exc)}, status_code=404))
+            else:  # uvicorn has it; another server could only say 403
+                await websocket.close(code=4404, reason=str(exc))
         except RuntimeError as exc:
             await websocket.close(code=1013, reason=str(exc))
     return None

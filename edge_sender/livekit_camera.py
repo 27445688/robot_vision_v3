@@ -15,6 +15,8 @@ from typing import Any
 
 import cv2
 
+from edge_sender.uvc_camera import fit
+
 RETRY_S = 5.0
 
 
@@ -50,15 +52,8 @@ async def publish(
     lost: asyncio.Future[int] = asyncio.get_running_loop().create_future()
     room.on("disconnected", lambda reason: None if lost.done() else lost.set_result(reason))
     await room.connect(url, token, rtc.RoomOptions(auto_subscribe=False))
-    capture = None
+    capture = picture = None
     try:
-        picture = rtc.VideoSource(width, height)
-        await room.local_participant.publish_track(
-            rtc.LocalVideoTrack.create_video_track("camera", picture),
-            # Everybody who watches wants the full picture, so smaller copies would only cost upload
-            rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA, simulcast=False),
-        )
-        print(f"publishing {camera!r} to room {room.name!r} as {room.local_participant.identity!r}", flush=True)
         due = time.monotonic()
         while not lost.done():
             if capture is None:
@@ -69,10 +64,18 @@ async def publish(
                 capture = None
                 await asyncio.sleep(0.1)
                 continue
-            if bgr.shape[:2] != (height, width):
-                bgr = cv2.resize(bgr, (width, height))
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            picture.capture_frame(rtc.VideoFrame(width, height, rtc.VideoBufferType.RGB24, rgb.tobytes()))
+            rgb = cv2.cvtColor(fit(bgr, width, height), cv2.COLOR_BGR2RGB)
+            h, w = rgb.shape[:2]
+            if picture is None:
+                picture = rtc.VideoSource(w, h)
+                await room.local_participant.publish_track(
+                    rtc.LocalVideoTrack.create_video_track("camera", picture),
+                    # Everybody who watches wants the full picture, so smaller copies would only cost upload
+                    rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA, simulcast=False),
+                )
+                who = room.local_participant.identity
+                print(f"publishing {camera!r} ({w}x{h}) to room {room.name!r} as {who!r}", flush=True)
+            picture.capture_frame(rtc.VideoFrame(w, h, rtc.VideoBufferType.RGB24, rgb.tobytes()))
             due = max(due + 1.0 / rate, time.monotonic() - 1.0 / rate)
             await asyncio.sleep(max(0.0, due - time.monotonic()))
         reason = rtc.DisconnectReason.Name(lost.result())
@@ -102,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--url", default=os.environ.get("LIVEKIT_URL", "ws://127.0.0.1:7880"))
     p.add_argument("--token", default=os.environ.get("LIVEKIT_TOKEN", ""), help="or set LIVEKIT_TOKEN")
     p.add_argument("--camera-index", default="0", help="camera number, device path or video file (played in a loop)")
-    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--width", type=int, default=1280, help="larger pictures are shrunk, keeping their proportions")
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--fps", type=float, default=0.0, help="default: 15 for a camera, the file's own rate for a file")
     args = p.parse_args(argv)

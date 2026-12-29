@@ -316,11 +316,11 @@ def test_urgent_events_keep_their_distance_and_expire() -> None:
 
     # What a question's frame shows is covered by its answer; what it interrupted and does not show is made up for
     at(30_000, "person_waving:person_2", busy=True)
-    policy.question_asked(30_100)
+    policy.question_asked()
     policy.shown_to_model(["person_waving:person_2"], 30_100)
     assert not at(31_500, "person_waving:person_2").should_run
     assert at(40_000, "person_passing:person_2:moving_left").should_run
-    policy.question_asked(40_200)
+    policy.question_asked()
     assert not at(40_300, busy=True).should_run
     assert at(41_100).events == ("person_passing:person_2:moving_left",)
 

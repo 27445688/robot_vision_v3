@@ -46,6 +46,19 @@ class CameraFrameSource(Protocol):
     def close(self) -> None: ...
 
 
+def fit(bgr: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Shrink a picture into ``width`` x ``height``, or an upright one into ``height`` x ``width``.
+
+    Its proportions stay as they are: a stretched face gives a wrong distance and is not recognised.
+    """
+    h, w = bgr.shape[:2]
+    if h > w:
+        width, height = height, width
+    scale = min(1.0, width / w, height / h)
+    size = max(2, round(w * scale / 2) * 2), max(2, round(h * scale / 2) * 2)  # encoders need even numbers
+    return bgr if size == (w, h) else _cv2.resize(bgr, size, interpolation=_cv2.INTER_AREA)
+
+
 class OpenCvUvcSource:
     """OpenCV VideoCapture source for SxS stereo, dual-UVC stereo, or mono UVC cameras."""
 
@@ -98,6 +111,7 @@ class OpenCvUvcSource:
             self._cap_left = self._open_one(self.camera_index, self.width, self.height)
 
     def _ensure_target_size(self, bgr: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+        """For stereo only: the calibration belongs to exactly this size."""
         if _cv2 is None or (bgr.shape[1] == target_w and bgr.shape[0] == target_h):
             return bgr
         return _cv2.resize(bgr, (target_w, target_h), interpolation=_cv2.INTER_LINEAR)
@@ -127,15 +141,15 @@ class OpenCvUvcSource:
         ok, frame = self._cap_left.read()
         if not ok or frame is None or frame.size == 0:
             return None
-        frame = self._ensure_target_size(frame, self.width, self.height)
         if self.layout == "sxs":
+            frame = self._ensure_target_size(frame, self.width, self.height)
             if frame.shape[1] % 2 != 0:
                 frame = frame[:, :-1]
             if self.swap_eyes:
                 half = frame.shape[1] // 2
                 frame = np.ascontiguousarray(np.concatenate([frame[:, half:], frame[:, :half]], axis=1))
             return frame, "sxs"
-        return frame, "mono"
+        return fit(frame, self.width, self.height), "mono"
 
     def close(self) -> None:
         for attr in ("_cap_left", "_cap_right"):
@@ -303,8 +317,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--camera-index", default="0", help="Primary UVC index (0, 1, ...) or video device path")
     p.add_argument("--right-camera-index", default="", help="Right UVC index when --layout dual")
     p.add_argument("--layout", choices=("mono", "sxs", "dual"), default="mono")
-    p.add_argument("--width", type=int, default=1280, help="Target frame width (default 1280 for 1280x720 RGB)")
-    p.add_argument("--height", type=int, default=720, help="Target frame height (default 720 for 1280x720 RGB)")
+    p.add_argument("--width", type=int, default=1280, help="Largest width; mono pictures keep their proportions")
+    p.add_argument("--height", type=int, default=720, help="Largest height; mono pictures keep their proportions")
     p.add_argument("--fps", type=float, default=15.0)
     p.add_argument("--fourcc", default="MJPG")
     p.add_argument("--swap-eyes", action="store_true")

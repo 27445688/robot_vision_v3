@@ -46,7 +46,7 @@
 5. **最新帧优先**：WebSocket 每个连接只保留一帧待处理，来不及处理的旧帧直接丢弃并计入 `dropped_frames`；LiveKit 的画面和发给大脑的 `gaze_target` 也只保留最新一帧。
 6. **阈值与模型分离**：模型只输出原始分数，业务阈值集中在 `config/calibration.json`，见[第 7 节](#7-标定与热更新)。
 7. **按说话时段选画面**（`session/views.py`）：文字送到时，用户通常已经说完约 1 秒，手里的东西可能已经放下。所以 V3 按大脑给出的说话起止时间，从最近 10 秒里取出那一段，挑出最合适的一帧：先看说话人手里有没有东西，再看是否正脸朝向机器人，然后比较清晰度和先后。没有说话时间（例如打字）时，在最近 2 秒里挑。
-8. **分段耗时**（`core/clock.py`）：记录 `capture_age_ms`、`batch_queue_ms`、`fast_infer_ms`、`fusion_attn_ms`、`semantic_ms`、`dispatch_ms`，可在 `/api/v3/metrics` 查看 P50 / P95 / P99。
+8. **分段耗时**（`core/clock.py`）：记录 `capture_age_ms`、`batch_queue_ms`、`fast_infer_ms`、`fusion_attn_ms`、`semantic_ms`、`dispatch_ms`，可在 `/api/v3/metrics` 查看 P50 / P95 / P99。每一帧还会写进 `runtime_state/clock_metrics.jsonl`，连同上一份 `clock_metrics.jsonl.1` 最多占 500 MB，三台机器人大约留住最近 6–12 小时。用服务配置里的 `service.clock_log_max_mb` 修改。写不进去时（例如硬盘满了）只在日志里提示一次，不影响画面处理。
 
 ## 4. 距离、活体与身份
 
@@ -166,6 +166,7 @@
 - 只看到背影时凭衣着命名可能认错，看清脸后才纠正：通常 1 秒左右；如果是坐到别人刚离开的位置上，约 3–4 秒。
 - 换用另一个人脸识别模型后，已记住的人都要重新记一次，因为没有保存照片。
 - 单目没有防翻拍，对着照片也能记住、认出人脸。
+- 判断“看清了，但不是这个人”的标准（相似度低于 0.25，脸的短边 ≥ 40 px，左右偏转 ≤ 45°）是按经验定的，还没有用真实人脸数据标定。
 
 **时间**
 
@@ -180,6 +181,5 @@
 
 **工程**
 
-- `runtime_state/clock_metrics.jsonl` 每帧追加一行，没有轮转，需要定期清理。
 - `bench` 和 `replay` 子命令依赖 `benchmarks/`，只能在仓库目录下运行。
 - 几台机器人共用一路摄像头时，V3 会为每台各分析一遍。

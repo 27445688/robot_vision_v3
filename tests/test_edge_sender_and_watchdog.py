@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from edge_sender.stereo_sxs import build_stereo_packet, pack_sxs_stereo
-from edge_sender.uvc_camera import OpenCvUvcSource, StereoCameraStreamer, _parse_cam_index
+from edge_sender.uvc_camera import OpenCvUvcSource, StereoCameraStreamer, _parse_cam_index, fit
 from edge_sender.ws_client import EdgeVisionWsClient
 from vision_v3.config import (
     GalleryConfig,
@@ -361,6 +361,31 @@ def test_uvc_source_helpers() -> None:
     src = OpenCvUvcSource(camera_index=0, right_camera_index=None, layout="dual")
     with pytest.raises(ValueError, match="right_camera_index"):
         src.open()
+
+
+def test_pictures_keep_their_proportions(tmp_path: Path) -> None:
+    cv2 = pytest.importorskip("cv2")
+    for (width, height), sent in {
+        (1280, 720): (1280, 720),
+        (1920, 1080): (1280, 720),
+        (640, 480): (640, 480),  # not blown up: that adds nothing but traffic
+        (1600, 1200): (960, 720),
+        (1080, 1920): (720, 1280),  # filmed upright
+        (853, 480): (852, 480),
+    }.items():
+        picture = fit(np.zeros((height, width, 3), np.uint8), 1280, 720)
+        assert picture.shape[1::-1] == sent, (width, height)
+
+    video = tmp_path / "upright.avi"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (480, 640))
+    for _ in range(2):
+        writer.write(np.zeros((640, 480, 3), np.uint8))
+    writer.release()
+    for layout, size in (("mono", (480, 640)), ("sxs", (1280, 480))):  # a stereo pair has to fit its calibration
+        camera = OpenCvUvcSource(camera_index=str(video), layout=layout, width=1280, height=480)
+        frame, _ = camera.read_frame()
+        camera.close()
+        assert frame.shape[1::-1] == size, layout
 
 
 def test_watchdog_rotating_log_writer_and_health_url_resolution(tmp_path: Path) -> None:

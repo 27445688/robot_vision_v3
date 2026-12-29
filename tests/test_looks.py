@@ -467,6 +467,57 @@ def test_ask_vision_after_a_head_turn_waits_for_a_new_still_frame(robot) -> None
     asyncio.run(run())
 
 
+def test_what_an_answer_has_shown_is_not_looked_at_again(robot, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def turn_and_ask(r: _Robot, away_ms: int) -> None:
+        await r.frames(5.0)
+        await asyncio.sleep(0.02)
+        r.heard.clear()
+        r.now_ms += away_ms  # no picture in the meantime
+        asked = asyncio.create_task(r.ask("这是什么", fresh_frame=True))
+        while not asked.done():
+            await asyncio.sleep(0)
+            await r.frames(0.1, cup=True)
+        await r.frames(6.0, cup=True)
+        await asyncio.sleep(0.02)
+        assert [feedback.trigger for feedback in r.heard] == ["directive"], away_ms
+
+    for away_ms in (0, 3500):
+        asyncio.run(turn_and_ask(robot(_Vlm()), away_ms))
+
+    async def long_sentence(r: _Robot) -> None:
+        await r.frames(5.0)
+        await asyncio.sleep(0.02)
+        r.heard.clear()
+        monkeypatch.setattr(UnifiedSemanticService, "background_full", True)  # other robots use it
+        await r.frames(1.5, cup=True)
+        await r.frames(5.0, cup=True, head_moving=True)  # so the best picture is one from the start
+        answer = await r.say("你看我手里这个杯子好不好看", speech_started_ago_ms=6400, speech_ended_ago_ms=900)
+        assert answer.device_ts_ms <= r.now_ms - 5000
+        monkeypatch.undo()
+        await r.frames(6.0, cup=True)
+        await asyncio.sleep(0.02)
+        assert [feedback.trigger for feedback in r.heard] == ["asr"]
+
+    asyncio.run(long_sentence(robot(_Vlm())))
+
+
+def test_after_an_answer_the_background_waits_even_if_the_camera_has_only_just_started(robot) -> None:
+    async def run() -> None:
+        r = robot(_Vlm())
+        asked = asyncio.create_task(r.ask("这是什么", fresh_frame=True))
+        while not asked.done():
+            await asyncio.sleep(0)
+            await r.frames(0.1)
+        answered_ms = r.now_ms
+        while len(r.heard) < 2:  # somebody has come in, which the answer was not about
+            await r.frames(0.1)
+            await asyncio.sleep(0)
+        assert r.heard[1].events == ["person_entered:person_1"]
+        assert r.now_ms - answered_ms >= 2900
+
+    asyncio.run(run())
+
+
 def test_clocks_of_brain_and_robot_need_not_match(robot) -> None:
     vlm = _Vlm()
     r = robot(vlm)

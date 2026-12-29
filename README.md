@@ -156,7 +156,7 @@ scripts\start_vision_v3_5090.bat --with-qwen4
 
 **V3 只认登记过的名字。** 登记表里有机器人用 LiveKit 时，用别的名字来连会被拒绝，握手返回 404。新增机器人要改登记表，然后重启 V3。
 
-**没有板子时**，用视频文件代替，播完会从头再放。三台就开三个窗口，各用各的令牌：
+**没有板子时**，用视频文件代替，播完会从头再放。画面保持原比例，超过 1280×720 才缩小，竖屏视频也可以用。三台就开三个窗口，各用各的令牌：
 
 ```bat
 .venv\Scripts\python.exe -m edge_sender.livekit_camera --url ws://你的LiveKit地址:7880 --token 令牌 --camera-index D:\test.mp4

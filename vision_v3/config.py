@@ -21,6 +21,7 @@ class ServiceConfig(StrictModel):
     max_concurrent_robots: int = Field(default=32, ge=1, le=512)
     session_idle_timeout_s: float = Field(default=300.0, gt=0.0)
     clock_log_path: str | None = "runtime_state/clock_metrics.jsonl"
+    clock_log_max_mb: int = Field(default=500, ge=1)  # the oldest lines are dropped beyond that
     auth_token_env: str | None = "VISION_V3_API_TOKEN"
 
 

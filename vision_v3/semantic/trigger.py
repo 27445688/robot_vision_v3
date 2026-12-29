@@ -68,19 +68,20 @@ class SemanticTriggerPolicy:
         """The background look finished normally, so its events are no longer in flight."""
         self._running = {}
 
-    def question_asked(self, now_ms: int, *, interrupted_background: bool = True) -> None:
-        """An answer describes the scene as well, so it restarts the background interval.
-
-        A background look that it interrupts is made up for only if it was about something urgent.
-        """
-        self._last_look_ms = now_ms
+    def question_asked(self, *, interrupted_background: bool = True) -> None:
+        """A background look that a question interrupts is made up for only if it was about something urgent."""
         if interrupted_background:
             interrupted = {event: seen_in for event, seen_in in self._running.items() if _urgent(event)}
             self._pending = {**interrupted, **self._pending}
         self._running = {}
 
     def shown_to_model(self, events: list[str], now_ms: int) -> None:
-        """The frame chosen for a question shows these events, so they need no look of their own."""
+        """The answer to a question describes the scene as well: the events on its frame need no look of
+        their own, and the background interval starts again.
+
+        ``now_ms`` is the newest frame's time. The one chosen for the question may be much older.
+        """
+        self._last_look_ms = now_ms
         for event in events:
             if self._pending.pop(event, None) is not None:
                 self._handled_events[event] = now_ms

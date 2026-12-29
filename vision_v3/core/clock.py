@@ -12,6 +12,7 @@ Records exact per-stage monotonic durations across concurrent robots:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -20,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+
+logger = logging.getLogger(__name__)
 
 STAGES = (
     "capture_age_ms",
@@ -108,7 +111,9 @@ def _percentile(sorted_values: list[float], q: float) -> float:
 class ClockRecorder:
     """Thread-safe ring + optional JSONL sink for multi-robot latency observability."""
 
-    def __init__(self, log_path: str | Path | None = None, *, window: int = 512) -> None:
+    def __init__(
+        self, log_path: str | Path | None = None, *, window: int = 512, max_log_mb: float = 500.0
+    ) -> None:
         self._lock = threading.Lock()
         self._window = max(16, int(window))
         self._samples: dict[str, deque[float]] = {
@@ -116,6 +121,8 @@ class ClockRecorder:
         }
         self._recent_records: deque[dict[str, Any]] = deque(maxlen=64)
         self._log_path = Path(log_path) if log_path else None
+        self._max_log_bytes = max_log_mb * 1_000_000
+        self._log_failing = False
         if self._log_path is not None:
             self._log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -129,9 +136,26 @@ class ClockRecorder:
                 self._samples[stage].append(float(value))
             self._recent_records.append(record)
             if self._log_path is not None:
-                with self._log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                self._write(self._log_path, record)
         return record
+
+    def _write(self, path: Path, record: dict[str, Any]) -> None:
+        """Append to the log, which together with one older file stays below the limit.
+
+        Failing, e.g. because the disk is full, only costs measurements and must not stop the frame.
+        """
+        try:
+            with path.open("ab") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n")
+                full = fh.tell() >= self._max_log_bytes / 2
+            if full:  # Windows refuses while somebody reads the file; the next frame tries again
+                path.replace(path.with_name(f"{path.name}.1"))
+        except OSError as exc:
+            if not self._log_failing:
+                logger.warning("cannot write %s: %s", path, exc)
+            self._log_failing = True
+        else:
+            self._log_failing = False
 
     def summary(self) -> dict[str, dict[str, float | int]]:
         with self._lock:
