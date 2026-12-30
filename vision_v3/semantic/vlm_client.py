@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -56,6 +57,7 @@ class VlmClient(Protocol):
         system_prompt: str,
         user_prompt: str,
         timeout_s: float | None = None,
+        closeups_bgr: Sequence[np.ndarray] = (),
     ) -> VlmResponse: ...
 
 
@@ -64,16 +66,19 @@ def _is_loopback_url(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
 
 
-def encode_bgr_jpeg_b64(image_bgr: np.ndarray, *, max_edge: int = 768, quality: int = 78) -> str:
-    """Resize preserving aspect ratio (never upscaling) and encode RGB JPEG as base64."""
+CLOSEUP_EDGE = 336  # pixels. The model sees patches of a fixed size, so a small face has to be enlarged
+
+
+def encode_bgr_jpeg_b64(image_bgr: np.ndarray, *, max_edge: int = 768, min_edge: int = 0, quality: int = 78) -> str:
+    """Resize preserving aspect ratio (enlarging only up to ``min_edge``) and encode RGB JPEG as base64."""
     rgb = image_bgr[:, :, ::-1] if (image_bgr.ndim == 3 and image_bgr.shape[2] >= 3) else image_bgr
     img = Image.fromarray(np.ascontiguousarray(rgb))
     long_edge = max(img.width, img.height)
-    if long_edge > max_edge:
-        scale = max_edge / float(long_edge)
+    if long_edge > max_edge or long_edge < min_edge:
+        scale = min(max(long_edge, min_edge), max_edge) / float(long_edge)
         img = img.resize(
             (max(1, round(img.width * scale)), max(1, round(img.height * scale))),
-            Image.Resampling.BILINEAR,
+            Image.Resampling.BILINEAR if scale < 1.0 else Image.Resampling.BICUBIC,
         )
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality, optimize=False)
@@ -180,7 +185,7 @@ class OpenAICompatVlmClient:
         self,
         *,
         model: str,
-        image_b64: str,
+        images_b64: list[str],
         system_prompt: str,
         user_prompt: str,
         stream: bool,
@@ -196,7 +201,10 @@ class OpenAICompatVlmClient:
                 {
                     "role": "user",
                     "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+                        *(
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}}
+                            for image in images_b64
+                        ),
                         {"type": "text", "text": user_prompt},
                     ],
                 },
@@ -234,7 +242,7 @@ class OpenAICompatVlmClient:
         base_url: str,
         model: str,
         api_key: str,
-        image_b64: str,
+        images_b64: list[str],
         system_prompt: str,
         user_prompt: str,
         timeout_s: float,
@@ -243,7 +251,7 @@ class OpenAICompatVlmClient:
         url = base_url.rstrip("/") + "/chat/completions"
         body = self._build_payload(
             model=model,
-            image_b64=image_b64,
+            images_b64=images_b64,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             stream=False,
@@ -266,7 +274,7 @@ class OpenAICompatVlmClient:
         base_url: str,
         model: str,
         api_key: str,
-        image_b64: str,
+        images_b64: list[str],
         system_prompt: str,
         user_prompt: str,
         timeout_s: float,
@@ -276,7 +284,7 @@ class OpenAICompatVlmClient:
         url = base_url.rstrip("/") + "/chat/completions"
         body = self._build_payload(
             model=model,
-            image_b64=image_b64,
+            images_b64=images_b64,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             stream=stream,
@@ -365,15 +373,17 @@ class OpenAICompatVlmClient:
         user_prompt: str,
         timeout_s: float | None = None,
         stream: bool | None = None,
+        closeups_bgr: Sequence[np.ndarray] = (),
     ) -> VlmResponse:
+        """``closeups_bgr`` go along as further pictures, enlarged if they are small."""
         t0 = time.perf_counter()
         eff_timeout = timeout_s or self.config.timeout_s
         eff_stream = self.config.stream if stream is None else stream
-        image_b64 = encode_bgr_jpeg_b64(
-            image_bgr,
-            max_edge=self.config.max_image_edge,
-            quality=self.config.jpeg_quality,
-        )
+        images_b64 = [
+            encode_bgr_jpeg_b64(image_bgr, max_edge=self.config.max_image_edge, quality=self.config.jpeg_quality)
+        ]
+        for closeup in closeups_bgr:
+            images_b64.append(encode_bgr_jpeg_b64(closeup, max_edge=CLOSEUP_EDGE, min_edge=CLOSEUP_EDGE, quality=90))
         primary_key = os.environ.get(self.config.api_key_env, "")
         sem, primary_client, fallback_client = self._ensure_async_primitives()
 
@@ -385,7 +395,7 @@ class OpenAICompatVlmClient:
                         base_url=self.config.base_url,
                         model=self.config.model,
                         api_key=primary_key,
-                        image_b64=image_b64,
+                        images_b64=images_b64,
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         timeout_s=eff_timeout,
@@ -398,7 +408,7 @@ class OpenAICompatVlmClient:
                         base_url=self.config.base_url,
                         model=self.config.model,
                         api_key=primary_key,
-                        image_b64=image_b64,
+                        images_b64=images_b64,
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         timeout_s=eff_timeout,
@@ -422,7 +432,7 @@ class OpenAICompatVlmClient:
                         base_url=self.config.fallback_base_url,
                         model=self.config.fallback_model,
                         api_key=fb_key,
-                        image_b64=image_b64,
+                        images_b64=images_b64,
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         timeout_s=eff_timeout,
@@ -435,7 +445,7 @@ class OpenAICompatVlmClient:
                         base_url=self.config.fallback_base_url,
                         model=self.config.fallback_model,
                         api_key=fb_key,
-                        image_b64=image_b64,
+                        images_b64=images_b64,
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
                         timeout_s=eff_timeout,
@@ -459,6 +469,7 @@ class FakeVlmClient:
         self.should_fail = should_fail
         self.calls = 0
         self.last_user_prompt = ""
+        self.last_closeups: Sequence[np.ndarray] = ()
 
     async def aclose(self) -> None:
         return None
@@ -482,9 +493,11 @@ class FakeVlmClient:
         system_prompt: str,
         user_prompt: str,
         timeout_s: float | None = None,
+        closeups_bgr: Sequence[np.ndarray] = (),
     ) -> VlmResponse:
         self.calls += 1
         self.last_user_prompt = user_prompt
+        self.last_closeups = closeups_bgr
         t0 = time.perf_counter()
         if self.simulated_ms > 0:
             await asyncio.sleep(self.simulated_ms / 1000.0)

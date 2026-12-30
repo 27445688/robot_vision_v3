@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
+
 from vision_v3.config import HostCalibrationConfig, SemanticVlmConfig
 from vision_v3.contracts.messages import (
     AsrEvent,
@@ -109,6 +111,31 @@ _ANSWER_THE_USER = "semantic_answer 的要求：只有需要看画面才能回�
 _ANSWER_THE_BRAIN = "semantic_answer 的要求：直接回答大脑的提问，不能为空；看不到就说看不到。"
 _TELL_THE_CHANGE = "semantic_answer 的要求：没有人提问，用一句话说明刚发生的变化，不能为空。"
 _NOTHING_TO_SAY = "semantic_answer 的要求：没有人提问，也没有新变化，填空字符串。"
+_SAY_IF_SO = "semantic_answer 的要求：没有人提问。是就用一句话写出来；不是或看不清楚，就填空字符串。"
+# What the fast layer suspects goes to the model as a question. Told "P1 smiles" instead, the model
+# reported a smile on a stern face; asked, it says no.
+_IS_IT_SO = {
+    "smile": "{tag}现在是不是在笑？",
+    "brow_shift": "{tag}现在是不是皱眉或挑眉？",
+    "object_presented": "{tag}手里是不是拿着东西？",
+}
+_COMPARE_FACES = (  # somebody may always look stern, and a slight smile shows only in comparison
+    "第二张图是{tag}平时的脸，第三张图是{tag}现在的脸，{tag}的表情和情绪只看这两张图的差别："
+    "嘴角比平时上扬就是 happy，眉头比平时皱是 confused 或 annoyed，瞪眼张嘴是 surprised，"
+    "差别轻微就写 subtle，没有差别才是 neutral。"
+)
+_LOOK_AT_FACE = "第二张图是{tag}的脸部放大图，{tag}的表情和情绪以它为准。"
+
+
+def face_closeup(frame_bgr: np.ndarray, person: Person3D | None) -> np.ndarray | None:
+    """The head from the full camera picture. In the picture the model gets, the face is only some 55 pixels wide."""
+    if person is None or person.face_box is None or not _has_clear_face_for_emotion(person):
+        return None
+    b = person.face_box
+    x1, x2 = round(b.x1 - 0.25 * b.width), round(b.x2 + 0.25 * b.width)
+    y1, y2 = round(b.y1 - 0.35 * b.height), round(b.y2 + 0.15 * b.height)
+    closeup = frame_bgr[max(0, y1) : max(0, y2), max(0, x1) : max(0, x2)]
+    return closeup if min(closeup.shape[:2]) >= 24 else None
 
 
 def summarize_person(person: Person3D, *, is_gaze_target: bool, label: str | None = None) -> PersonSummary3D:
@@ -190,6 +217,8 @@ class UnifiedSemanticService:
         active_speaker: Person3D | None,
         events: list[str],
         previous: Exchange | None = None,
+        closeup_of: str | None = None,
+        with_usual_face: bool = False,
     ) -> str:
         mark_by_pid = {m.person_id: m for m in marks}
         lines: list[str] = []
@@ -206,10 +235,11 @@ class UnifiedSemanticService:
                 elif p and p.motion_state == "moving_right":
                     motion = "，正在向右快速走动"
                 waving = "，正在挥手打招呼" if (p and p.is_waving) else ""
-                cue = f"，面部线索:{p.facial_cue.cue_hint}" if (p and p.facial_cue and p.facial_cue.cue_hint) else ""
-                held = f"，手持:{','.join(p.held_objects)}" if (p and p.held_objects) else ""
-                desc_parts.append(f"P{m.number}({m.side},{dist},{facing}{face_vis}{motion}{waving}{cue}{held})")
+                desc_parts.append(f"P{m.number}({m.side},{dist},{facing}{face_vis}{motion}{waving})")
             lines.append("画面人物编号：" + "；".join(desc_parts))
+        if closeup_of in mark_by_pid:
+            tag = f"P{mark_by_pid[closeup_of].number}"
+            lines.append((_COMPARE_FACES if with_usual_face else _LOOK_AT_FACE).format(tag=tag))
         if active_speaker is not None:
             mk = mark_by_pid.get(active_speaker.person_id)
             tag = f"P{mk.number}" if mk else active_speaker.person_id
@@ -221,8 +251,9 @@ class UnifiedSemanticService:
             lines.append(f"大脑定向提问：{directive.question}")
         if asr and asr.text.strip():
             lines.append(f"用户刚才说：{asr.text.strip()}")
+        news: list[str] = []
+        questions: list[str] = []
         if events:
-            readable_events: list[str] = []
             for ev in events[:4]:
                 parts = ev.split(":")
                 kind = parts[0]
@@ -230,31 +261,34 @@ class UnifiedSemanticService:
                 mk = mark_by_pid.get(pid)
                 tag = f"P{mk.number}" if mk else pid
                 if kind == "person_entered" and tag:
-                    readable_events.append(f"{tag}刚进入画面")
+                    news.append(f"{tag}刚进入画面")
                 elif kind == "person_left" and tag:
-                    readable_events.append(f"{tag}离开画面")
+                    news.append(f"{tag}离开画面")
                 elif kind == "person_passing" and tag:
                     direction = "向左" if (len(parts) >= 3 and parts[2] == "moving_left") else "向右"
-                    readable_events.append(f"{tag}正{direction}快速走过")
+                    news.append(f"{tag}正{direction}快速走过")
                 elif kind == "person_waving" and tag:
-                    readable_events.append(f"{tag}正在挥手打招呼")
+                    news.append(f"{tag}正在挥手打招呼")
                 elif kind == "hand_raised" and tag:
-                    readable_events.append(f"{tag}举手")
-                elif kind == "expression_changed" and tag:
-                    hint = parts[2] if len(parts) >= 3 else "变化"
-                    readable_events.append(f"{tag}表情变化({hint})")
-                elif kind == "object_presented" and tag:
-                    obj = parts[2] if len(parts) >= 3 else "物体"
-                    readable_events.append(f"{tag}手持{obj}")
+                    news.append(f"{tag}举手")
+                elif kind in ("expression_changed", "object_presented") and tag:
+                    question = _IS_IT_SO.get(parts[2] if kind == "expression_changed" else kind)
+                    if question is not None:
+                        questions.append(question.format(tag=tag))
                 else:
-                    readable_events.append(ev)
-            lines.append("刚刚发生的画面变化事件：" + "，".join(readable_events))
+                    news.append(ev)
+            if news:
+                lines.append("刚刚发生的画面变化事件：" + "，".join(news))
         if asr and asr.text.strip():
             lines.append(_ANSWER_THE_USER)
         elif directive and directive.question:
             lines.append(_ANSWER_THE_BRAIN)
+        elif questions:
+            # With "请仔细看图回答" instead, a slight smile went unnoticed although both faces were there
+            lines.append(("请对比平时的脸回答：" if with_usual_face else "请仔细看图回答：") + "".join(questions))
+            lines.append(_TELL_THE_CHANGE if news else _SAY_IF_SO)
         else:
-            lines.append(_TELL_THE_CHANGE if events else _NOTHING_TO_SAY)
+            lines.append(_TELL_THE_CHANGE if news else _NOTHING_TO_SAY)
         lines.append("请输出单行紧凑 JSON。")
         return "\n".join(lines)
 
@@ -380,6 +414,14 @@ class UnifiedSemanticService:
         vlm_ms = 0.0
         error: str | None = None
 
+        partner = active_speaker or (snapshot.find_person(gaze_id) if gaze_id else None)
+        events = [] if trigger == "heartbeat" else attention.events  # what goes on for a while is no news
+        face_of = partner
+        if background := asr is None and directive is None:
+            changed = next((event.split(":")[1] for event in events if event.startswith("expression_changed:")), "")
+            face_of = snapshot.find_person(changed) or partner
+        closeup = face_closeup(snapshot.frame.left_bgr, face_of)
+        usual_face = face_of.usual_face if background and face_of is not None and closeup is not None else None
         marked_image = draw_marks(snapshot.frame.left_bgr, marks) if self.config.privacy_mask_names else snapshot.frame.left_bgr
         user_prompt = self._build_user_prompt(
             snapshot,
@@ -387,8 +429,10 @@ class UnifiedSemanticService:
             asr=asr,
             directive=directive,
             active_speaker=active_speaker,
-            events=[] if trigger == "heartbeat" else attention.events,  # what goes on for a while is no news
+            events=events,
             previous=previous,
+            closeup_of=face_of.person_id if face_of is not None and closeup is not None else None,
+            with_usual_face=usual_face is not None,
         )
         try:
             resp = await self.client.analyze(
@@ -396,12 +440,12 @@ class UnifiedSemanticService:
                 system_prompt=SYSTEM_PROMPT_V3,
                 user_prompt=user_prompt,
                 timeout_s=self.config.timeout_s,
+                closeups_bgr=[picture for picture in (usual_face, closeup) if picture is not None],
             )
             vlm_ms = resp.latency_ms
             if resp.structured:
                 raw_ans = str(resp.structured.get("semantic_answer") or "")
                 raw_sum = str(resp.structured.get("scene_summary") or "")
-                partner = active_speaker or (snapshot.find_person(gaze_id) if gaze_id else None)
                 (emotion, intensity), person_emotions = self._read_emotions(
                     resp.structured, snapshot, marks, partner, annoyance
                 )

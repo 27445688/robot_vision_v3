@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -288,17 +289,37 @@ class WaveActivityTracker:
             del self._history[pid]
 
 
-class FacialCueTracker:
-    """Fast-layer 68-landmark facial geometry delta detector to wake Qwen3-VL FP8 on expression shifts.
+EXPR_HOLD_MS = 250  # a change that lasts; blinks and wavering points do not
+EYES_CLOSED_MS = 1000
+EXPR_STILL_DEG = 8.0
+EXPR_BASELINE_MS = 1500
 
-    Computes lightweight smile lift, brow lift, and eye aspect ratio (EAR) from RTMW's 68
-    facial landmarks (<0.1ms) and emits ``changed=True`` when a person's expression shifts
-    noticeably from their rolling neutral baseline.
+
+@dataclass(slots=True)
+class _UsualFace:
+    """What a face looked like lately, with the head held as it is."""
+
+    smile: float
+    brow: float
+    eyes: float
+    yaw: float
+    pitch: float
+    seen_ms: int
+    frames: int = 1
+    hint: str | None = None  # what is different now ...
+    hint_since_ms: int = 0  # ... and since when
+
+
+class FacialCueTracker:
+    """Notices that somebody's expression may have changed, so that the large model takes a look.
+
+    It only says when to look, not what there is to see. The points come from a picture of the whole
+    person, in which the face is small, and turning the head changes every proportion of it. So a
+    change counts only while the head is held still, and only when it lasts.
     """
 
     def __init__(self) -> None:
-        # person_id -> (ema_smile, ema_brow, ema_ear, sample_count)
-        self._baselines: dict[str, tuple[float, float, float, int]] = {}
+        self._usual: dict[str, _UsualFace] = {}
 
     def update(
         self,
@@ -306,93 +327,102 @@ class FacialCueTracker:
         keypoints: Keypoints133 | None,
         thresholds: WholeBodyThresholds,
         *,
+        now_ms: int,
         head_pose: HeadPose | None = None,
     ) -> FacialCueActivity | None:
-        if keypoints is None:
+        measured = _face_proportions(keypoints, thresholds)
+        yaw, pitch = (head_pose.yaw_deg, head_pose.pitch_deg) if head_pose is not None else (0.0, 0.0)
+        if measured is None or abs(yaw) > thresholds.expr_max_yaw_deg:
             return None
-        if head_pose is not None and abs(head_pose.yaw_deg) > thresholds.expr_max_yaw_deg:
-            return None
-        f68 = keypoints.face68
-        if f68.shape != (68, 3):
-            return None
-        needed = (19, 24, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51, 54, 57)
-        if float(np.min(f68[list(needed), 2])) < 0.35:
-            return None
+        smile, brow, eyes = measured
+        usual = self._usual.get(person_id)
+        dt_ms = now_ms - usual.seen_ms if usual is not None else 0
+        if (
+            usual is None
+            or not 0 <= dt_ms <= EXPR_BASELINE_MS
+            or max(abs(yaw - usual.yaw), abs(pitch - usual.pitch)) > EXPR_STILL_DEG
+        ):
+            self._usual[person_id] = _UsualFace(smile, brow, eyes, yaw, pitch, now_ms)
+            return _facial_cue(measured, None)
 
-        inter_eye = float(np.linalg.norm(f68[45, :2] - f68[36, :2]))
-        if inter_eye < max(4.0, thresholds.expr_min_inter_eye_px):
-            return None
-
-        # Smile ratio: mouth width + upward lift of mouth corners relative to mouth vertical center
-        mouth_w = float(np.linalg.norm(f68[54, :2] - f68[48, :2])) / inter_eye
-        mouth_mid_y = 0.5 * (float(f68[51, 1]) + float(f68[57, 1]))
-        corner_y = 0.5 * (float(f68[48, 1]) + float(f68[54, 1]))
-        corner_lift = (mouth_mid_y - corner_y) / inter_eye  # positive when corners pull upward
-        smile_ratio = mouth_w + 1.5 * corner_lift
-
-        # Brow lift ratio: vertical distance from eyebrows (19, 24) to eyes (37/38, 43/44)
-        left_brow_gap = (0.5 * (float(f68[37, 1]) + float(f68[38, 1])) - float(f68[19, 1])) / inter_eye
-        right_brow_gap = (0.5 * (float(f68[43, 1]) + float(f68[44, 1])) - float(f68[24, 1])) / inter_eye
-        brow_lift_ratio = 0.5 * (left_brow_gap + right_brow_gap)
-
-        # Eye Aspect Ratio (EAR) across both eyes
-        def _ear(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int) -> float:
-            w = max(1.0, float(np.linalg.norm(f68[p3, :2] - f68[p0, :2])))
-            v1 = float(np.linalg.norm(f68[p1, :2] - f68[p5, :2]))
-            v2 = float(np.linalg.norm(f68[p2, :2] - f68[p4, :2]))
-            return (v1 + v2) / (2.0 * w)
-
-        ear = 0.5 * (_ear(36, 37, 38, 39, 40, 41) + _ear(42, 43, 44, 45, 46, 47))
-
-        prev = self._baselines.get(person_id)
-        if prev is None:
-            self._baselines[person_id] = (smile_ratio, brow_lift_ratio, ear, 1)
-            return FacialCueActivity(
-                smile_ratio=round(smile_ratio, 4),
-                brow_lift_ratio=round(brow_lift_ratio, 4),
-                eye_aspect_ratio=round(ear, 4),
-                changed=False,
-                cue_hint=None,
-            )
-
-        base_smile, base_brow, base_ear, count = prev
-        d_smile = smile_ratio - base_smile
-        d_brow = brow_lift_ratio - base_brow
-        d_ear = ear - base_ear
-        delta_thr = thresholds.expr_delta_threshold
-
-        changed = False
-        hint: str | None = None
-        if count >= 2:
-            if d_smile >= delta_thr:
-                changed = True
+        limit = thresholds.expr_delta_threshold
+        hint = None
+        if usual.frames >= thresholds.expr_window_frames:
+            if eyes < 0.16 and usual.eyes - eyes >= 0.06:
+                hint = "eyes_closed"  # first, as closing them moves the points of the brows as well
+            elif smile - usual.smile >= limit:
                 hint = "smile"
-            elif abs(d_brow) >= delta_thr:
-                changed = True
+            elif abs(brow - usual.brow) >= limit:
                 hint = "brow_shift"
-            elif ear < 0.16 and d_ear <= -delta_thr * 0.8:
-                changed = True
-                hint = "eyes_closed"
-
-        alpha = 0.25 if changed else (1.0 / min(max(2, thresholds.expr_window_frames), count + 1))
-        self._baselines[person_id] = (
-            base_smile * (1.0 - alpha) + smile_ratio * alpha,
-            base_brow * (1.0 - alpha) + brow_lift_ratio * alpha,
-            base_ear * (1.0 - alpha) + ear * alpha,
-            count + 1,
-        )
-        return FacialCueActivity(
-            smile_ratio=round(smile_ratio, 4),
-            brow_lift_ratio=round(brow_lift_ratio, 4),
-            eye_aspect_ratio=round(ear, 4),
-            changed=changed,
-            cue_hint=hint,
-        )
+        if hint != usual.hint:
+            usual.hint, usual.hint_since_ms = hint, now_ms
+        usual.seen_ms = now_ms
+        if hint is None:
+            share = max(1.0 / (usual.frames + 1), min(1.0, dt_ms / EXPR_BASELINE_MS))
+            usual.smile += share * (smile - usual.smile)
+            usual.brow += share * (brow - usual.brow)
+            usual.eyes += share * (eyes - usual.eyes)
+            usual.yaw += share * (yaw - usual.yaw)
+            usual.pitch += share * (pitch - usual.pitch)
+            usual.frames += 1
+            return _facial_cue(measured, None, as_usual=usual.frames > thresholds.expr_window_frames)
+        elif now_ms - usual.hint_since_ms >= (EYES_CLOSED_MS if hint == "eyes_closed" else EXPR_HOLD_MS):
+            self._usual[person_id] = _UsualFace(smile, brow, eyes, yaw, pitch, now_ms)  # reported once
+            return _facial_cue(measured, hint)
+        return _facial_cue(measured, None)
 
     def prune(self, active_ids: set[str]) -> None:
-        stale = [pid for pid in self._baselines if pid not in active_ids]
+        stale = [pid for pid in self._usual if pid not in active_ids]
         for pid in stale:
-            del self._baselines[pid]
+            del self._usual[pid]
+
+
+def _facial_cue(
+    measured: tuple[float, float, float], hint: str | None, *, as_usual: bool = False
+) -> FacialCueActivity:
+    smile, brow, eyes = (round(value, 4) for value in measured)
+    return FacialCueActivity(
+        smile_ratio=smile,
+        brow_lift_ratio=brow,
+        eye_aspect_ratio=eyes,
+        changed=hint is not None,
+        cue_hint=hint,
+        as_usual=as_usual,
+    )
+
+
+def _face_proportions(
+    keypoints: Keypoints133 | None, thresholds: WholeBodyThresholds
+) -> tuple[float, float, float] | None:
+    """Mouth width with raised corners, height of the brows, and opening of the eyes, by the distance of the eyes."""
+    if keypoints is None:
+        return None
+    f68 = keypoints.face68
+    if f68.shape != (68, 3):
+        return None
+    needed = (19, 24, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 51, 54, 57)
+    if float(np.min(f68[list(needed), 2])) < 0.35:
+        return None
+    inter_eye = float(np.linalg.norm(f68[45, :2] - f68[36, :2]))
+    if inter_eye < max(4.0, thresholds.expr_min_inter_eye_px):
+        return None
+
+    mouth_w = float(np.linalg.norm(f68[54, :2] - f68[48, :2])) / inter_eye
+    mouth_mid_y = 0.5 * (float(f68[51, 1]) + float(f68[57, 1]))
+    corner_y = 0.5 * (float(f68[48, 1]) + float(f68[54, 1]))
+    smile = mouth_w + 1.5 * (mouth_mid_y - corner_y) / inter_eye
+
+    left_brow_gap = (0.5 * (float(f68[37, 1]) + float(f68[38, 1])) - float(f68[19, 1])) / inter_eye
+    right_brow_gap = (0.5 * (float(f68[43, 1]) + float(f68[44, 1])) - float(f68[24, 1])) / inter_eye
+
+    def eye(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int) -> float:
+        w = max(1.0, float(np.linalg.norm(f68[p3, :2] - f68[p0, :2])))
+        v1 = float(np.linalg.norm(f68[p1, :2] - f68[p5, :2]))
+        v2 = float(np.linalg.norm(f68[p2, :2] - f68[p4, :2]))
+        return (v1 + v2) / (2.0 * w)
+
+    eyes = 0.5 * (eye(36, 37, 38, 39, 40, 41) + eye(42, 43, 44, 45, 46, 47))
+    return smile, 0.5 * (left_brow_gap + right_brow_gap), eyes
 
 
 def _hand_gesture_from_21(hand: np.ndarray, body_height: float, thresholds: WholeBodyThresholds) -> tuple[list[str], float]:

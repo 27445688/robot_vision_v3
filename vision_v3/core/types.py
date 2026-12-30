@@ -216,6 +216,7 @@ class FacialCueActivity:
     eye_aspect_ratio: float
     changed: bool
     cue_hint: str | None  # "smile" | "brow_shift" | "eyes_closed" | None
+    as_usual: bool = False  # the face looks as it did for a while
 
 
 @dataclass(slots=True)
@@ -264,6 +265,7 @@ class Person3D:
     lip_activity: LipActivity | None = None
     wave_activity: WaveActivity | None = None
     facial_cue: FacialCueActivity | None = None
+    usual_face: np.ndarray | None = None  # what the face looked like just before its expression changed
     gestures: list[str] = field(default_factory=list)
     finger_length_ratio: float = 0.0
     held_objects: list[str] = field(default_factory=list)

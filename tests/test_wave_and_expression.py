@@ -22,6 +22,7 @@ from vision_v3.core.types import (
     Box,
     FaceObservation,
     HeadPose,
+    Keypoints133,
     Person3D,
     StereoFrame,
     Vec3,
@@ -115,56 +116,87 @@ def test_attention_prioritizes_specific_waver_without_interrupting_active_speake
     assert dec_hold.command.mode == "wave" and dec_hold.command.target_person_id == "person_2"
 
 
-def test_facial_cue_shift_wakes_qwen3_vl_for_per_person_emotion_feedback(tmp_path: Path) -> None:
-    # 1. Unit check on 68-pt FacialCueTracker
-    cue_tracker = FacialCueTracker()
-    thresh = WholeBodyThresholds()
-    box = Box(180, 60, 460, 460)
-    for _ in range(3):
-        c_neutral = cue_tracker.update("person_1", _synthetic_keypoints_for_box(box, smile_lift=0.0), thresh)
-    assert c_neutral is not None and c_neutral.changed is False
+FRAME_MS = 80  # some 12 frames per second
 
-    c_smile = cue_tracker.update("person_1", _synthetic_keypoints_for_box(box, smile_lift=1.0), thresh)
-    assert c_smile is not None and c_smile.changed is True and c_smile.cue_hint == "smile"
 
-    # 2. End-to-end RobotSession test: neutral frames skip VLM, sudden smile wakes VLM and populates person_emotions!
-    frame_step = {"idx": 0}
+def _face(*, smile: float = 0.0, yaw: float = 0.0, eyes_closed: bool = False) -> tuple[Keypoints133, HeadPose]:
+    keypoints = _synthetic_keypoints_for_box(Box(180, 60, 460, 460), yaw_deg=yaw, smile_lift=smile)
+    if eyes_closed:
+        lids = [23 + i for i in (37, 38, 40, 41, 43, 44, 46, 47)]
+        keypoints.points[lids, 1] = keypoints.points[23 + 36, 1]
+    return keypoints, HeadPose(yaw, 0.0, 0.0, True, 0.9)
 
-    def dynamic_scene(img: np.ndarray) -> DetPoseRawOutput:
-        idx = frame_step["idx"]
-        frame_step["idx"] += 1
-        smile = 1.0 if idx == 4 else 0.0
-        b = Box(80, 40, 240, 230)
-        return DetPoseRawOutput(
-            people=[RawPersonDetPose(b, 0.95, _synthetic_keypoints_for_box(b, smile_lift=smile), track_id=1)]
-        )
 
-    srv = ServerConfig(
+def _noticed(faces: list[tuple[Keypoints133, HeadPose]]) -> list[tuple[int, str | None]]:
+    """The frames on which a change of expression is reported."""
+    tracker = FacialCueTracker()
+    cues = [
+        tracker.update("person_1", keypoints, WholeBodyThresholds(), now_ms=1000 + FRAME_MS * i, head_pose=pose)
+        for i, (keypoints, pose) in enumerate(faces)
+    ]
+    return [(i, cue.cue_hint) for i, cue in enumerate(cues) if cue is not None and cue.changed]
+
+
+def test_a_smile_is_noticed_once_and_when_it_lasts() -> None:
+    calm, smiling = [_face()] * 12, [_face(smile=0.4)]
+    assert _noticed(calm + smiling * 30) == [(16, "smile")]  # after a quarter of a second
+    assert _noticed(calm + smiling * 2 + calm) == []
+    assert _noticed(calm + smiling * 10 + calm * 4 + smiling * 10) == [(16, "smile"), (74, "smile")]
+    assert _noticed([_face(smile=0.05 * (i % 2)) for i in range(60)]) == []  # the points waver
+    assert _noticed([_face()] + smiling * 30) == []  # somebody who smiles from the start looks like that
+
+
+def test_turning_the_head_and_blinking_are_no_change_of_expression() -> None:
+    calm = [_face()] * 12
+    turns = [_face(yaw=yaw) for yaw in (-6, -17, -29, -36, -50, -70, -70, -50, -36, -29, -17, -6)]
+    assert _noticed(calm + turns + calm + [_face(yaw=30)] * 20 + calm) == []
+    assert _noticed(calm + [_face(eyes_closed=True)] * 4 + calm) == []
+    assert _noticed(calm + [_face(eyes_closed=True)] * 20) == [(25, "eyes_closed")]  # a second is no blink
+    # Smiling while looking to the side counts just the same
+    aside = [_face(yaw=25)]
+    assert _noticed(calm + aside * 12 + [_face(yaw=25, smile=0.4)] * 10) == [(28, "smile")]
+
+
+def test_the_model_is_asked_to_look_at_a_face_and_not_told_what_to_see(tmp_path: Path) -> None:
+    now = {"smile": 0.0}
+
+    def scene(_image: np.ndarray) -> DetPoseRawOutput:
+        box = Box(400, 40, 800, 700)
+        keypoints = _synthetic_keypoints_for_box(box, smile_lift=now["smile"])
+        return DetPoseRawOutput(people=[RawPersonDetPose(box, 0.95, keypoints, track_id=1)])
+
+    config = ServerConfig(
         service=ServiceConfig(clock_log_path=None),
         semantic_vlm=SemanticVlmConfig(provider="fake"),
         gallery=GalleryConfig(path=str(tmp_path / "faces.sqlite3")),
     )
-    pool = SharedGpuInferencePool(srv.gpu_pool, det_pose_backend=FakeDetPoseBackend(scene_provider=dynamic_scene))
-    fake_vlm = FakeVlmClient()
-    sem = UnifiedSemanticService(srv.semantic_vlm, client=fake_vlm)
-    mgr = SessionManager(srv, gpu_pool=pool, semantic_service=sem)
+    pool = SharedGpuInferencePool(config.gpu_pool, det_pose_backend=FakeDetPoseBackend(scene_provider=scene))
+    vlm = FakeVlmClient()
+    manager = SessionManager(
+        config, gpu_pool=pool, semantic_service=UnifiedSemanticService(config.semantic_vlm, client=vlm)
+    )
     try:
-        sess = mgr.get_or_create("robot_a")
-        img = np.full((240, 320, 3), 120, dtype=np.uint8)
-        results = []
-        for i in range(5):
-            # Space frames 1500ms apart after initial entry so debounce allows expression_changed trigger cleanly
-            ts = 1000 + i * 1500
-            res = asyncio.run(sess.process_frame(StereoFrame("robot_a", i + 1, ts, ts + 5, img, img)))
-            results.append(res)
-
-        # Frame 5 (idx=4): smile cue fires -> wakes Qwen3-VL FP8 -> person_emotions populated!
-        last = results[-1]
-        assert any(e.startswith("expression_changed:person_1:smile") for e in last.attention.events)
-        assert last.feedback is not None
-        assert last.feedback.emotion == "happy"
-        assert last.feedback.person_emotions.get("person_1") == "happy"
-        assert "面部线索:smile" in fake_vlm.last_user_prompt
-        assert last.compat_v2["legacy_face"]["tracks"][0]["expression"] == "happy"
+        session = manager.get_or_create("robot_a")
+        looks = []
+        for i in range(60):
+            now["smile"] = 0.6 if i >= 45 else 0.0
+            ts = 10_000 + FRAME_MS * i
+            picture = np.zeros((720, 1280, 3), dtype=np.uint8)
+            picture[:, 400:800] = 100 + i  # where the person is; tells from which frame a picture comes
+            step = asyncio.run(session.process_frame(StereoFrame("robot_a", i + 1, ts, ts, picture)))
+            if step.feedback is not None:
+                # cut out of the full picture, so without the frame that is drawn around people
+                faces = [(int(face.min()) - 100, int(face.max()) - 100) for face in vlm.last_closeups]
+                looks.append((i, step.feedback, vlm.last_user_prompt, faces))
+        assert len(looks) == 2
+        assert looks[0][3] == [(0, 0)] and "第二张图是P1的脸部放大图" in looks[0][2]
+        frame, feedback, prompt, faces = looks[1]
+        assert frame == 49 and feedback.trigger == "scene_change"
+        assert "请对比平时的脸回答：P1现在是不是在笑？" in prompt and "就填空字符串" in prompt and "不能为空" not in prompt
+        assert "smile" not in prompt and "第二张图是P1平时的脸，第三张图是P1现在的脸" in prompt
+        (usual, _), (present, _) = faces
+        assert present == 49 and 13 < 45 - usual <= 26  # one to two seconds before the smile began
+        assert feedback.emotion == "happy" and feedback.person_emotions == {"person_1": "happy"}
+        assert feedback.people[0].expression_hint == "smile"
     finally:
-        mgr.close()
+        manager.close()

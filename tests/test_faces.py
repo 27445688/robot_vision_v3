@@ -62,7 +62,7 @@ class _Vlm(FakeVlmClient):
         self.go_on = asyncio.Event()
         self.go_on.set()
 
-    async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+    async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None, closeups_bgr=()) -> VlmResponse:
         self.calls += 1
         self.last_user_prompt = user_prompt
         await self.go_on.wait()

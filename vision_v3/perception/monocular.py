@@ -13,6 +13,7 @@ GPU models and < 0.1 ms host CPU overhead:
 from __future__ import annotations
 
 import math
+from collections import deque
 
 import numpy as np
 
@@ -187,6 +188,34 @@ def _person_scale_px(person: Person3D) -> float:
     if person.body_box is not None and person.body_box.is_valid():
         return max(24.0, person.body_box.width * 0.55)
     return 80.0
+
+
+class HeldObjectFilter:
+    """Keeps only what was at the same person's hand several times within a second.
+
+    In a flat picture, something on a desk behind an arm looks as if it were held. It is mostly found on
+    a frame or two only, while something in a hand moves along with it and stays.
+    """
+
+    SIGHTINGS = 3
+    WITHIN_MS = 1000
+
+    def __init__(self) -> None:
+        self._sightings: dict[tuple[str, str], deque[int]] = {}
+
+    def update(self, people: list[Person3D], objects: list[Detection3D], now_ms: int) -> None:
+        self._sightings = {
+            key: seen for key, seen in self._sightings.items() if 0 <= now_ms - seen[-1] <= self.WITHIN_MS
+        }
+        for person in people:
+            for label in list(person.held_objects):
+                seen = self._sightings.setdefault((person.person_id, label), deque(maxlen=self.SIGHTINGS))
+                seen.append(now_ms)
+                if len(seen) < self.SIGHTINGS or now_ms - seen[0] > self.WITHIN_MS:
+                    person.held_objects.remove(label)
+                    for obj in objects:
+                        if obj.label == label and obj.owner_person_id == person.person_id:
+                            obj.owner_person_id = None
 
 
 def associate_held_objects_mono(

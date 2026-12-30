@@ -67,7 +67,7 @@ class _Vlm(FakeVlmClient):
         self.running = self.peak = 0
         self.hold_answers: asyncio.Event | None = None  # when set, questions are answered only after this
 
-    async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+    async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None, closeups_bgr=()) -> VlmResponse:
         said = next((ln[6:] for ln in user_prompt.splitlines() if ln.startswith("用户刚才说：")), "background")
         self.looks.append((said, _has_cup(image_bgr)))
         self.prompts.append(user_prompt)
@@ -383,7 +383,7 @@ def test_a_look_that_failed_says_so_instead_of_answering(robot) -> None:
     class _Broken(FakeVlmClient):
         outcome: Any = None
 
-        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None, closeups_bgr=()) -> VlmResponse:
             if isinstance(self.outcome, Exception):
                 raise self.outcome
             return VlmResponse(text=self.outcome, structured=None, model="m", provider="fake", latency_ms=1.0)
@@ -428,13 +428,29 @@ def test_the_model_is_told_what_this_look_is_for(robot) -> None:
         assert "回答用户刚才说的话" in instruction() and "与画面无关时填空字符串" in instruction()
         await r.ask("左边有什么")
         assert "回答大脑的提问，不能为空" in instruction()
-        await r.frames(20.0, fps=1, cup=True)  # the cup has long been held up when the refresh comes round
+        await r.frames(20.0, fps=4, cup=True)  # the cup has long been held up when the refresh comes round
         await asyncio.sleep(0.02)
         assert r.heard[-1].trigger == "heartbeat" and "object_presented:person_1:cup" in r.heard[-1].events
         assert "没有新变化，填空字符串" in instruction() and "刚刚发生" not in vlm.prompts[-1]
 
     asyncio.run(run())
     assert "“semantic_answer 的要求”" in SYSTEM_PROMPT_V3
+
+
+def test_something_that_is_at_the_hand_for_a_moment_only_is_not_held(robot) -> None:
+    vlm = _Vlm()
+    r = robot(vlm)
+
+    async def run() -> list[str]:
+        await r.frames(5.0)
+        for _ in range(6):  # a thing on the desk behind the arm, found on two frames now and then
+            await r.frames(0.2, cup=True)
+            step = await r.frames(1.0)
+            assert step.snapshot.people[0].held_objects == []
+        await asyncio.sleep(0.02)
+        return [event for feedback in r.heard for event in feedback.events]
+
+    assert not any(event.startswith("object_presented") for event in asyncio.run(run()))
 
 
 def test_ask_vision_after_a_head_turn_waits_for_a_new_still_frame(robot) -> None:
@@ -630,7 +646,7 @@ def test_emotion_is_that_of_the_conversation_partner_and_never_guessed(robot) ->
     facing = {"right": True}
 
     class _Emotional(FakeVlmClient):
-        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None, closeups_bgr=()) -> VlmResponse:
             moods = {"P1": "sad strong", "P2": "happy subtle"}
             answer = {"semantic_answer": "", "emotion": "sad", "person_emotions": moods}
             return VlmResponse(text="", structured=answer, model="m", provider="fake", latency_ms=1.0)
@@ -665,7 +681,7 @@ def mood(robot):
     now = {"written": "neutral", "yaw_deg": 0.0}
 
     class _Moody(FakeVlmClient):
-        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+        async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None, closeups_bgr=()) -> VlmResponse:
             answer = {"semantic_answer": "", "person_emotions": {"P1": now["written"]}}
             return VlmResponse(text="", structured=answer, model="m", provider="fake", latency_ms=1.0)
 

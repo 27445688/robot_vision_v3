@@ -155,7 +155,7 @@ def livekit(monkeypatch: pytest.MonkeyPatch) -> _FakeLiveKit:
 
 
 class _SlowVlm(FakeVlmClient):
-    async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None) -> VlmResponse:
+    async def analyze(self, image_bgr, *, system_prompt, user_prompt, timeout_s=None, closeups_bgr=()) -> VlmResponse:
         await asyncio.sleep(0.05)
         answer = {
             "semantic_answer": "杯子是蓝色的",

@@ -24,7 +24,7 @@ from vision_v3.inference.backends import DetPoseRawOutput, FakeDetPoseBackend, R
 from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.semantic.decider import HybridSocialDecider, addressed_to_robot, deictic_target
 from vision_v3.semantic.marks import Mark, _draw_marks_pil, bind_names, choose_marks
-from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService, _how_far
+from vision_v3.semantic.service import SYSTEM_PROMPT_V3, UnifiedSemanticService, _how_far, face_closeup
 from vision_v3.semantic.trigger import SemanticTriggerPolicy
 from vision_v3.semantic.vlm_client import FakeVlmClient
 from vision_v3.session.manager import SessionManager
@@ -314,6 +314,101 @@ def test_event_raised_during_debounce_or_inflight_call_is_not_lost() -> None:
     policy = new_policy()
     policy.evaluate_frame(_snapshot_at(10_300, *both), ["person_entered:person_2"], thresholds=thresholds)
     assert not policy.evaluate_frame(_snapshot_at(11_300, "person_1"), [], thresholds=thresholds).should_run
+
+
+def test_an_expression_is_looked_at_on_the_frame_that_shows_it() -> None:
+    thresholds = HostCalibrationConfig().semantic_trigger
+    person = Person3D(person_id="person_1", body_track_id=1, body_box=Box(100, 100, 300, 400), confidence=0.9)
+
+    def frame(ts_ms: int) -> WorldSnapshot:
+        picture = np.zeros((480, 640, 3), dtype=np.uint8)
+        return WorldSnapshot("r", StereoFrame("r", ts_ms, ts_ms, ts_ms, picture), people=[person])
+
+    for free_at_ms, seen_at_ms in ((13_100, 11_000), (19_000, 19_000)):  # after five seconds it is no longer news
+        policy = SemanticTriggerPolicy()
+        assert policy.evaluate_frame(frame(10_000), [], thresholds=thresholds).trigger == "heartbeat"
+        smile = "expression_changed:person_1:smile"
+        assert not policy.evaluate_frame(frame(11_000), [smile], thresholds=thresholds).should_run
+        assert not policy.evaluate_frame(frame(11_100), [], thresholds=thresholds).should_run
+        look = policy.evaluate_frame(frame(free_at_ms), [], thresholds=thresholds)
+        assert look.events == (smile,) and look.view is not None
+        assert look.view.frame.device_ts_ms == seen_at_ms
+
+
+def test_what_only_seems_to_be_so_is_not_told_as_a_fact() -> None:
+    client = FakeVlmClient()
+    service = UnifiedSemanticService(SemanticVlmConfig(provider="fake"), client=client)
+    person = Person3D(person_id="person_1", body_track_id=1, body_box=Box(100, 100, 300, 400), confidence=0.9)
+    person.held_objects = ["cup"]
+    picture = np.zeros((480, 640, 3), dtype=np.uint8)
+    snapshot = WorldSnapshot("r", StereoFrame("r", 1, 10_000, 10_000, picture), people=[person])
+
+    def prompt_for(*events: str) -> str:
+        attention = MultiPersonAttentionEngine("r", RobotProfile()).step(snapshot, calibration=HostCalibrationConfig())
+        attention.events = list(events)
+        asyncio.run(
+            service.analyze(snapshot, attention, trigger="scene_change", calibration=HostCalibrationConfig())
+        )
+        return client.last_user_prompt
+
+    held = prompt_for("object_presented:person_1:cup")
+    assert "请仔细看图回答：P1手里是不是拿着东西？" in held and "cup" not in held
+    assert "不是或看不清楚，就填空字符串" in held and "刚刚发生" not in held
+
+    # What moves is measured, and one picture cannot show it
+    both = prompt_for("person_entered:person_1", "expression_changed:person_1:smile", "object_presented:person_1:cup")
+    assert "刚刚发生的画面变化事件：P1刚进入画面\n" in both
+    assert "P1现在是不是在笑？P1手里是不是拿着东西？" in both and "不能为空" in both
+    assert "是不是皱眉或挑眉？" in prompt_for("expression_changed:person_1:brow_shift")
+
+
+def test_the_model_gets_the_face_that_changed_and_not_the_one_the_robot_looks_at() -> None:
+    client = FakeVlmClient()
+    service = UnifiedSemanticService(SemanticVlmConfig(provider="fake"), client=client)
+    picture = np.zeros((480, 640, 3), dtype=np.uint8)
+    people = []
+    for i, x in enumerate((100, 400), 1):
+        person = Person3D(person_id=f"person_{i}", body_track_id=i, body_box=Box(x, 100, x + 150, 400), confidence=0.9)
+        person.face_box, person.head_pose = Box(x + 20, 120, x + 110, 210), HeadPose(0.0, 0.0, 0.0, True, 0.9)
+        person.position_3d = Vec3(0.0, 0.0, 1.0)
+        picture[:, x : x + 150] = 50 * i
+        people.append(person)
+    people[1].usual_face = np.full((90, 90, 3), 7, dtype=np.uint8)
+    snapshot = WorldSnapshot("r", StereoFrame("r", 1, 10_000, 10_000, picture), people=people)
+    attention = MultiPersonAttentionEngine("r", RobotProfile()).step(snapshot, calibration=HostCalibrationConfig())
+    attention.command.target_person_id = "person_1"
+
+    def faces(*events: str, **fields) -> tuple[list[int], str]:
+        attention.events = list(events)
+        trigger = "asr" if fields else "scene_change"
+        look = service.analyze(snapshot, attention, trigger=trigger, calibration=HostCalibrationConfig(), **fields)
+        asyncio.run(look)
+        return [int(np.median(face)) for face in client.last_closeups], client.last_user_prompt
+
+    shown, prompt = faces("expression_changed:person_2:smile")
+    assert shown == [7, 100] and "第二张图是P2平时的脸，第三张图是P2现在的脸" in prompt and "P2现在是不是在笑？" in prompt
+    assert faces("person_waving:person_1")[0] == [50]
+    assert faces("expression_changed:person_1:eyes_closed")[1].count("semantic_answer 的要求：没有人提问，也没有新变化") == 1
+    # Somebody has said something, so it is about them
+    said = AsrEvent(robot_id="r", utterance_id="u", text="你看我", ts_ms=10_000)
+    shown, prompt = faces("expression_changed:person_2:smile", asr=said)
+    assert shown == [50] and "第二张图是P1的脸部放大图" in prompt and "是不是在笑" not in prompt
+
+
+def test_the_face_is_cut_out_of_the_full_picture() -> None:
+    picture = np.zeros((720, 1280, 3), dtype=np.uint8)
+    picture[200:300, 600:690] = 255
+    person = Person3D(person_id="person_1", body_track_id=1, body_box=Box(500, 180, 800, 720), confidence=0.9)
+    person.face_box = Box(600, 200, 690, 300)
+    person.head_pose = HeadPose(10.0, 0.0, 0.0, True, 0.9)
+    closeup = face_closeup(picture, person)
+    assert closeup is not None and closeup.shape[:2] == (150, 134)
+    assert (closeup > 0).all(axis=2).sum() == 100 * 90  # all of it, with some room for the hair and the chin
+    person.face_box = Box(-10, -10, 60, 60)  # at the edge of the picture
+    assert face_closeup(picture, person).shape[:2] == (70, 78)
+    person.head_pose = HeadPose(70.0, 0.0, 0.0, False, 0.9)
+    assert face_closeup(picture, person) is None  # turned away
+    assert face_closeup(picture, None) is None
 
 
 def test_urgent_events_keep_their_distance_and_expire() -> None:

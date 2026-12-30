@@ -33,7 +33,7 @@
     "wave_min_box_height_px": 110.0,
     "wave_min_wrist_conf": 0.50,
     "expr_window_frames": 6,
-    "expr_delta_threshold": 0.08,
+    "expr_delta_threshold": 0.05,
     "expr_min_inter_eye_px": 18.0,
     "expr_max_yaw_deg": 38.0
   },

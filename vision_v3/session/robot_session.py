@@ -29,7 +29,7 @@ from vision_v3.inference.backends import DetPoseRawOutput
 from vision_v3.inference.pool import SharedGpuInferencePool, build_stereo_input
 from vision_v3.perception.camera_motion import CameraMotion
 from vision_v3.perception.fusion import PersonFaceReIDFusion
-from vision_v3.perception.monocular import MonoDistanceSmoother, estimate_person_distance_mono
+from vision_v3.perception.monocular import HeldObjectFilter, MonoDistanceSmoother, estimate_person_distance_mono
 from vision_v3.perception.stereo import (
     camera_to_robot_angles,
     check_face_liveness,
@@ -45,7 +45,7 @@ from vision_v3.perception.wholebody_geometry import (
     extract_hand_gestures,
 )
 from vision_v3.semantic.annoyance import AnnoyanceCheck
-from vision_v3.semantic.service import Exchange, UnifiedSemanticService
+from vision_v3.semantic.service import Exchange, UnifiedSemanticService, face_closeup
 from vision_v3.semantic.trigger import SemanticTriggerPolicy
 from vision_v3.session.look_slot import LookSlot
 from vision_v3.session.views import choose_view, image_sharpness, who_was_speaking
@@ -100,7 +100,9 @@ class RobotSession:
         self.lip_tracker = LipActivityTracker()
         self.wave_tracker = WaveActivityTracker()
         self.facial_cue_tracker = FacialCueTracker()
+        self._usual_faces: dict[str, tuple[int, np.ndarray, np.ndarray]] = {}  # taken at, the one before, the last one
         self.mono_distance_smoother = MonoDistanceSmoother()
+        self.held_objects = HeldObjectFilter()
         self.fusion = PersonFaceReIDFusion()
         self.camera_motion = CameraMotion()
         self.attention = MultiPersonAttentionEngine(robot_id, profile)
@@ -498,11 +500,13 @@ class RobotSession:
                 if p.wave_activity.is_waving and "waving" not in p.gestures:
                     p.gestures.append("waving")
                 p.facial_cue = self.facial_cue_tracker.update(
-                    p.person_id, p.keypoints, cal.wholebody, head_pose=p.head_pose
+                    p.person_id, p.keypoints, cal.wholebody, now_ms=frame.device_ts_ms, head_pose=p.head_pose
                 )
+                self._compare_with_usual_face(p, frame)
             self.lip_tracker.prune(active_ids)
             self.wave_tracker.prune(active_ids)
             self.facial_cue_tracker.prune(active_ids)
+            self._usual_faces = {pid: faces for pid, faces in self._usual_faces.items() if pid in active_ids}
             self.mono_distance_smoother.prune(active_ids)
 
             objects = [
@@ -521,6 +525,7 @@ class RobotSession:
                 max_m=cal.stereo.near_field_max_m,
                 mono_thresholds=cal.mono,
             )
+            self.held_objects.update(people, objects, frame.device_ts_ms)
 
             snapshot = WorldSnapshot(
                 robot_id=self.robot_id,
@@ -586,6 +591,19 @@ class RobotSession:
             compat_v2=compat_payloads,
             clock_record=clock_record,
         )
+
+    def _compare_with_usual_face(self, person: Person3D, frame: StereoFrame) -> None:
+        """Remember what a face usually looks like, and hand that along when its expression changes."""
+        cue, faces = person.facial_cue, self._usual_faces.get(person.person_id)
+        if cue is None:
+            return
+        if cue.changed and faces is not None:
+            person.usual_face = faces[1]  # a second or two old. The last one may show the beginning of a smile
+        elif cue.as_usual and (faces is None or not 0 <= frame.device_ts_ms - faces[0] < 1000):
+            closeup = face_closeup(frame.left_bgr, person)
+            if closeup is not None:
+                closeup = closeup.copy()  # not the whole picture
+                self._usual_faces[person.person_id] = (frame.device_ts_ms, faces[2] if faces else closeup, closeup)
 
     def compat_payloads(self, snapshot: WorldSnapshot, attention: AttentionDecision) -> dict[str, Any]:
         """The v2 messages with this frame's positions; none while positions are not sent."""

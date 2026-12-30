@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import http.server
+import io
 import json
 import socketserver
 import threading
@@ -13,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 
 from vision_v3.config import SemanticVlmConfig, load_server_config
@@ -264,7 +267,7 @@ def test_httpx_streaming_sse_parsing_and_total_deadline() -> None:
             base_url=cfg.base_url,
             model=cfg.model,
             api_key="",
-            image_b64="AAAA",
+            images_b64=["AAAA"],
             system_prompt="SYS",
             user_prompt="USER",
             timeout_s=1.0,
@@ -284,7 +287,7 @@ def test_httpx_streaming_sse_parsing_and_total_deadline() -> None:
                 base_url=cfg.base_url,
                 model=cfg.model,
                 api_key="",
-                image_b64="AAAA",
+                images_b64=["AAAA"],
                 system_prompt="SYS",
                 user_prompt="USER",
                 timeout_s=0.09,
@@ -326,3 +329,31 @@ def test_aclose_really_closes_the_http_pool() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_closeups_go_along_as_further_and_enlarged_pictures(monkeypatch) -> None:
+    client = OpenAICompatVlmClient(SemanticVlmConfig(provider="llama_cpp", base_url="http://127.0.0.1:1/v1"))
+    sent: list[dict] = []
+
+    async def answer(_client, *, images_b64, system_prompt, user_prompt, model, stream, **_rest):
+        payload = dict(images_b64=images_b64, system_prompt=system_prompt, user_prompt=user_prompt)
+        sent.append(client._build_payload(model=model, stream=stream, **payload))
+        return "{}", None
+
+    monkeypatch.setattr(client, "_call_endpoint_httpx", answer)
+    picture, face = np.zeros((720, 1280, 3), np.uint8), np.zeros((120, 100, 3), np.uint8)
+
+    async def look() -> None:
+        await client.analyze(picture, system_prompt="S", user_prompt="U")
+        await client.analyze(picture, system_prompt="S", user_prompt="U", closeups_bgr=[face])
+        await client.analyze(picture, system_prompt="S", user_prompt="U", closeups_bgr=[face, face.transpose(1, 0, 2)])
+        await client.aclose()
+
+    asyncio.run(look())
+    sizes = []
+    for body in sent:
+        *pictures, text = body["messages"][1]["content"]
+        assert text == {"type": "text", "text": "U"}
+        jpegs = [base64.b64decode(p["image_url"]["url"].split(",")[1]) for p in pictures]
+        sizes.append([Image.open(io.BytesIO(jpeg)).size for jpeg in jpegs])
+    assert sizes == [[(768, 432)], [(768, 432), (280, 336)], [(768, 432), (280, 336), (336, 280)]]

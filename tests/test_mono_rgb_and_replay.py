@@ -24,7 +24,7 @@ from vision_v3.config import (
 from vision_v3.core.types import Box, Detection3D, HeadPose, Keypoints133, Person3D, StereoFrame
 from vision_v3.inference.pool import SharedGpuInferencePool
 from vision_v3.perception.fusion import PersonFaceReIDFusion
-from vision_v3.perception.monocular import MonoDistanceSmoother, estimate_person_distance_mono
+from vision_v3.perception.monocular import HeldObjectFilter, MonoDistanceSmoother, estimate_person_distance_mono
 from vision_v3.perception.stereo import scaled_intrinsics
 from vision_v3.perception.wholebody_geometry import associate_held_objects_3d
 
@@ -234,6 +234,26 @@ def test_somebody_far_away_measures_as_far_and_not_as_unknown_or_near() -> None:
     assert measure(Box(300, 60, 700, 700), shoulders_px=25, yaw_deg=0.0) == pytest.approx(1.0, abs=0.05)
     assert measure(Box(300, 60, 700, 700), face_px=125, shoulders_px=25, yaw_deg=0.0) == pytest.approx(1.04, abs=0.05)
     assert measure(Box(500, 100, 750, 700), shoulders_px=40, yaw_deg=0.0) == pytest.approx(1.6, abs=0.1)
+
+
+def test_only_what_stays_at_the_hand_counts_as_held() -> None:
+    def held_on(sightings: list[int], *, frames: int = 30, fps: int = 12) -> list[int]:
+        held = HeldObjectFilter()
+        out = []
+        for i in range(frames):
+            person = Person3D(person_id="p", body_track_id=1, body_box=Box(0, 0, 100, 200), confidence=0.9)
+            cup = Detection3D(label="cup", box=Box(90, 100, 110, 130), confidence=0.6)
+            if i in sightings:
+                person.held_objects, cup.owner_person_id = ["cup"], "p"
+            held.update([person], [cup], 10_000 + round(1000 * i / fps))
+            assert (cup.owner_person_id == "p") == (person.held_objects == ["cup"])
+            if person.held_objects:
+                out.append(i)
+        return out
+
+    assert held_on([5, 6, 25]) == []  # something orange on the desk behind the arm
+    assert held_on(list(range(5, 30))) == list(range(7, 30))
+    assert held_on(list(range(2, 30, 3))) == list(range(8, 30, 3))  # found on every third frame
 
 
 def test_monocular_held_object_association_excludes_furniture() -> None:

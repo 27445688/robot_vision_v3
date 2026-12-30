@@ -315,7 +315,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 
 - `status`：`ok` 或 `failed`。失败时 `error` 是 `no_frame`（3 秒内没有画面）、`timeout`、`model_error` 或 `bad_output`（输出不完整），`semantic_answer` 为空，`scene_summary` 只有“画面中有1人：张三约1.3米。”这类感知摘要，没有画面时为空。
 - `trigger`：`asr`、`directive`、`scene_change`、`heartbeat`，含义见[架构文档第 6 节](ARCHITECTURE_V3.md#6-慢层什么时候看图semantictriggerpysessionlook_slotpy)。
-- `semantic_answer`：30 字以内。有人提问时是直接回答，用户的话与画面无关时为空；没人提问但画面有变化时，用一句话说明变化；定时刷新（`heartbeat`）时为空。
+- `semantic_answer`：30 字以内。有人提问时是直接回答，用户的话与画面无关时为空；没人提问但画面有变化时，用一句话说明变化；定时刷新（`heartbeat`）时为空。因为表情或手里的东西去看图、但看不出明显表情或手里没东西时也为空，表示没有要说的。
 - `scene_summary`：60–100 字的画面描述，写的是事实，由大脑用自己的口吻说出来。
 - `emotion`：正在对话的那个人的情绪；`person_emotions` 是每个人的情绪。共 9 种：
 
@@ -340,8 +340,8 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 | `person_passing:…:moving_left` | 快速走过，`moving_left` / `moving_right` 是画面里的方向 |
 | `speaker_changed` | 说话人变为此人 |
 | `person_waving` / `hand_raised` | 正在挥手 / 正举着手 |
-| `object_presented:…:cup` | 手里拿着某物 |
-| `expression_changed:…:smile` | 表情变化：`smile`、`brow_shift`、`eyes_closed` |
+| `object_presented:…:cup` | 手里可能拿了东西，物品名是检测模型猜的；到底拿着什么，以 `scene_summary` 为准 |
+| `expression_changed:…:smile` | 表情可能变了：`smile`、`brow_shift`、`eyes_closed`；到底是什么情绪，以 `emotion` 为准 |
 
 一直挥手或拿着同一样东西时，后面几次看图里还会出现同样的事件，不要当成重复发生。
 

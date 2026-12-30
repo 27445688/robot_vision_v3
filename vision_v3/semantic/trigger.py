@@ -23,6 +23,8 @@ _TRIGGER_EVENT_PREFIXES = (
 # time a later look came round, the hand would be down and the passer-by gone.
 _URGENT_EVENT_PREFIXES = ("person_waving:", "person_passing:")
 _URGENT_EXPIRES_MS = 5_000  # after that it is no longer news
+# Can wait for its turn, but is gone by then: it is looked at on the frame that shows it as well
+_FLEETING_EVENT_PREFIX = "expression_changed:"
 
 
 def _worth_a_look(event: str) -> bool:
@@ -139,7 +141,11 @@ class SemanticTriggerPolicy:
             return SemanticTriggerDecision(False, reason="nothing_new")
         if busy:
             return SemanticTriggerDecision(False, reason="busy")
-        return self._start(now_ms, trigger, reason, snapshot)
+        fleeting = (seen_in for event, seen_in in self._pending.items() if event.startswith(_FLEETING_EVENT_PREFIX))
+        view = next(fleeting, snapshot)
+        if not 0 <= now_ms - view.frame.device_ts_ms <= _URGENT_EXPIRES_MS:
+            view = snapshot
+        return self._start(now_ms, trigger, reason, view)
 
     def _start(
         self, now_ms: int, trigger: Literal["scene_change", "heartbeat"], reason: str, view: WorldSnapshot

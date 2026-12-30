@@ -170,7 +170,7 @@ class WholeBodyThresholds(StrictModel):
     wave_min_box_height_px: float = Field(default=110.0, ge=0.0, le=1000.0)
     wave_min_wrist_conf: float = Field(default=0.50, ge=0.1, le=0.95)
     expr_window_frames: int = Field(default=6, ge=2, le=20)
-    expr_delta_threshold: float = Field(default=0.08, gt=0.005, le=1.0)
+    expr_delta_threshold: float = Field(default=0.05, gt=0.005, le=1.0)
     expr_min_inter_eye_px: float = Field(default=18.0, ge=0.0, le=300.0)
     expr_max_yaw_deg: float = Field(default=38.0, ge=10.0, le=90.0)
 
