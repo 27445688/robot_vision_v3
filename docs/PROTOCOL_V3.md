@@ -263,8 +263,8 @@
 - `target_person_id` 是正在跟踪的人，`face_box` 和 `body_box` 是他在这一帧里的坐标。
 - `people` 列出画面里的所有人。`label` 是描述里对这个人的称呼：认识的写姓名，不认识的写位置，例如“左边的人”“左边第二个人”。`identity_state` 为 `identified`（认识）、`pending`（正在确认）、`unknown`（不认识）或 `no_face`（没看到脸）。`held_objects` 是英文物品名。
 - `face_box` 为 `null` 表示这一帧看不到脸，例如背对镜头，此时可以改用 `body_box`。
-- `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，说明为什么跟踪这个人，见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
-- `state`：`tracking` 正常跟踪；`waiting` 指令的目标不在画面里；`idle` 没有目标，由机器人自行播放待机动作。
+- `mode`：`directive`、`speaker`、`wave`、`glance`、`ambient`、`idle`，说明为什么跟踪这个人，例如 `glance` 是跟着快速走过的人，或看一眼新来的人。见[架构文档第 5 节](ARCHITECTURE_V3.md#5-多人注意力attentionenginepy)。
+- `state`：`tracking` 正常跟踪；`waiting` 指令的目标不在画面里（在画面里就会跟踪，多远都行）；`idle` 没有目标，由机器人自行播放待机动作。
 - `ts_ms` 是这一帧的时间，`expires_at_ms` 比它晚 500 ms。500 ms 没收到新消息时，机器人应停止跟随。
 
 ### 视觉反馈 `vision_feedback`

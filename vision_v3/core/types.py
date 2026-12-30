@@ -259,7 +259,7 @@ class Person3D:
     body_azimuth_deg: float | None = None
     body_elevation_deg: float | None = None
     velocity_px_per_s: tuple[float, float] = (0.0, 0.0)
-    motion_state: str = "stationary"  # stationary | moving_left | moving_right
+    motion_state: str = "stationary"  # stationary | moving_left | moving_right | unknown while the head turns
     head_pose: HeadPose | None = None
     lip_activity: LipActivity | None = None
     wave_activity: WaveActivity | None = None

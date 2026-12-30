@@ -165,6 +165,138 @@ def test_a_wave_and_somebody_hurrying_past_count_at_any_distance() -> None:
     assert [e for frame in range(60, 80) for e in _sees(engine, frame, near, far).events] == []
 
 
+def _walker(*, motion: str = "moving_left") -> Person3D:
+    """Somebody who hurries past at the other end of the room."""
+    person = _person("person_7", z_m=6.0)
+    person.body_box, person.motion_state = Box(400, 200, 510, 415), motion
+    return person
+
+
+def _followed(engine: MultiPersonAttentionEngine, frames: range, *people: Person3D) -> list[str | None]:
+    return [_sees(engine, frame, *people).command.target_person_id for frame in frames]
+
+
+def test_whoever_hurries_past_is_followed_until_they_stop_or_are_gone() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    sitting = _person("person_1", z_m=5.4)
+    assert _followed(engine, range(10), sitting) == [None] * 10
+    start = [_sees(engine, frame, sitting, _walker()) for frame in range(10, 40)]
+    assert [s.command.target_person_id for s in start] == [None] * 2 + ["person_7"] * 28
+    assert {(s.command.mode, s.command.state) for s in start[2:]} == {("glance", "tracking")}
+    assert start[-1].command.body_box is not None
+    assert [e for s in start for e in s.events] == ["person_passing:person_7:moving_left"]
+
+    assert _followed(engine, range(40, 42), sitting) == [None] * 2  # not found for a moment
+    behind_a_desk = _walker()
+    behind_a_desk.body_box = Box(300, 100, 370, 190)
+    assert _followed(engine, range(42, 60), sitting, behind_a_desk) == ["person_7"] * 18
+    head_turns = _walker(motion="unknown")
+    assert _followed(engine, range(60, 90), sitting, head_turns) == ["person_7"] * 30
+
+    stopped = _followed(engine, range(90, 110), sitting, _walker(motion="stationary"))
+    assert stopped == ["person_7"] * 12 + [None] * 8  # 1.2 s
+
+    assert _followed(engine, range(110, 120), sitting, _walker())[2:] == ["person_7"] * 8
+    assert _followed(engine, range(120, 130), sitting) == [None] * 10  # gone
+    other = _walker()
+    other.person_id = "person_8"
+    assert _followed(engine, range(130, 136), sitting, _walker())[2:] == ["person_7"] * 4
+    assert _followed(engine, range(136, 142), sitting, other)[2:] == ["person_8"] * 4  # does not wait for the first
+
+
+def test_the_person_in_front_is_left_only_for_a_moment() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    near = _person("person_1", z_m=1.0)
+    assert _followed(engine, range(100), near) == ["person_1"] * 100
+    look = _followed(engine, range(100, 300), near, _walker())
+    first, brief = look.index("person_7"), 13  # 1.2 s and the frame it starts on
+    assert first == 2 and look[2:15] == ["person_7"] * brief
+    assert look[15:82] == ["person_1"] * 67  # not again within 8 s
+    assert "person_7" in look[82:85]
+
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    _followed(engine, range(5), near)
+    assert _followed(engine, range(5, 9), near, _walker())[-1] == "person_7"
+    assert _followed(engine, range(9, 12), near) == ["person_1"] * 3  # gone, so straight back
+
+    # Somebody further away is not left waiting for a word, so the whole walk is watched
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    further = _person("person_1", z_m=3.0)
+    assert set(_followed(engine, range(5), further)) == {"person_1"}
+    assert set(_followed(engine, range(5, 65), further, _walker())[2:]) == {"person_7"}
+    after = _followed(engine, range(65, 90), further)
+    assert after[:12] == [None] * 12 and after[13:] == ["person_1"] * 12
+
+    # Speaking, waving and what the brain asks for come first
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    assert _followed(engine, range(5), further, _walker())[-1] == "person_7"
+    engine.mark_speaker("person_1", now_ms=10_500, hold_ms=3000)
+    assert _followed(engine, range(5, 30), further, _walker()) == ["person_1"] * 25
+
+    # Afterwards the robot stays with whom it had turned to, and does not go back to somebody from before
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    two = [_person("person_1", z_m=3.0), _person("person_2", z_m=2.8)]
+    before = _followed(engine, range(5), *two)[-1]
+    other = "person_1" if before == "person_2" else "person_2"
+    assert _followed(engine, range(5, 9), *two, _walker())[-1] == "person_7"
+    engine.mark_speaker(other, now_ms=10_900, hold_ms=1000)
+    assert set(_followed(engine, range(9, 24), *two)) == {other}
+    assert _followed(engine, range(24, 28), *two, _walker())[-1] == "person_7"
+    second = _walker()
+    second.person_id = "person_8"
+    assert _followed(engine, range(28, 33), *two, second)[-1] == "person_8"
+    assert _followed(engine, range(33, 50), *two)[-1] == other
+
+    waves = _person("person_2", z_m=5.0)
+    waves.gestures = ["waving"]
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    assert _followed(engine, range(5), _walker())[-1] == "person_7"
+    assert _sees(engine, 5, waves, _walker()).command.mode == "wave"
+
+
+def test_a_clock_that_is_set_back_does_not_stop_the_robot_from_following_people() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    assert _followed(engine, range(5000, 5010), _walker())[-1] == "person_7"
+    assert _followed(engine, range(10), _person("person_1", z_m=3.0))[-1] == "person_1"
+
+
+def test_one_walk_is_reported_once_even_if_the_head_turns_meanwhile() -> None:
+    engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+    walk = [_walker(motion="unknown" if frame % 20 > 9 else "moving_left") for frame in range(200)]
+    events = [e for frame, walker in enumerate(walk) for e in _sees(engine, frame, walker).events]
+    assert events == ["person_passing:person_7:moving_left"]
+
+
+def test_whoever_comes_into_view_because_the_head_turns_has_not_come_in() -> None:
+    def comes_into_view(motion: str) -> list[str]:
+        engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+        person = _person("person_1", z_m=3.0)
+        person.motion_state = motion
+        first = _sees(engine, 0, person).events
+        person.motion_state = "stationary"
+        rest = [e for frame in range(1, 40) for e in _sees(engine, frame, person).events]
+        return first + rest
+
+    assert comes_into_view("stationary") == ["person_entered:person_1"]
+    assert comes_into_view("unknown") == []
+
+
+def test_the_brain_can_have_anybody_followed_who_is_in_the_picture() -> None:
+    far = [_person("person_1", z_m=5.0), _person("person_2", name="李四", z_m=6.0)]
+    for wish, found in (
+        ({"target_person_id": "person_1"}, "person_1"),
+        ({"target_name": "李四"}, "person_2"),
+        ({"target_person_id": "person_3"}, None),
+    ):
+        engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
+        assert _sees(engine, 0, *far).command.target_person_id is None
+        directive = VisionDirective(robot_id="robot_a", request_id="q", action="look_at", ts_ms=10_050, **wish)
+        engine.apply_directive(directive, calibration=HostCalibrationConfig())
+        command = _sees(engine, 1, *far).command
+        assert (command.mode, command.target_person_id) == ("directive", found)
+        assert command.state == ("tracking" if found else "waiting")
+
+
 def test_everybody_in_the_frame_is_described_and_not_only_the_target() -> None:
     engine = MultiPersonAttentionEngine("robot_a", RobotProfile())
     guest = _person("person_1", name="小明", z_m=0.8, lip_speaking=True)

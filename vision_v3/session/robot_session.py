@@ -27,6 +27,7 @@ from vision_v3.gallery import enrollment as learning
 from vision_v3.gallery import FaceLibrary, clean_name
 from vision_v3.inference.backends import DetPoseRawOutput
 from vision_v3.inference.pool import SharedGpuInferencePool, build_stereo_input
+from vision_v3.perception.camera_motion import CameraMotion
 from vision_v3.perception.fusion import PersonFaceReIDFusion
 from vision_v3.perception.monocular import MonoDistanceSmoother, estimate_person_distance_mono
 from vision_v3.perception.stereo import (
@@ -101,6 +102,7 @@ class RobotSession:
         self.facial_cue_tracker = FacialCueTracker()
         self.mono_distance_smoother = MonoDistanceSmoother()
         self.fusion = PersonFaceReIDFusion()
+        self.camera_motion = CameraMotion()
         self.attention = MultiPersonAttentionEngine(robot_id, profile)
         self.trigger_policy = SemanticTriggerPolicy()
 
@@ -406,6 +408,8 @@ class RobotSession:
                     )
 
             tenant = self.profile.tenant_id
+            boxes = [p.body_box for p in people if p.body_box is not None]
+            turning = self.camera_motion.is_turning(frame.left_bgr, boxes, frame.device_ts_ms)
             people = self.fusion.update(
                 people=people,
                 faces=faces,
@@ -414,6 +418,7 @@ class RobotSession:
                 matcher=lambda emb: self.faces.match(tenant, emb),
                 is_known=lambda name: self.faces.knows(tenant, name),
                 face_reid_skipped=(fast.face_reid is None),
+                head_moving=turning or frame.head_moving,
             )
             if self._enrollment is not None and not frame.head_moving:
                 self._enrollment.look(

@@ -227,7 +227,9 @@ class MultiPersonAttentionEngine:
                 limit *= REACH_MARGIN if state.in_reach else 1.0 / REACH_MARGIN
             in_reach = p.distance_m is None or st.near_field_min_m <= p.distance_m <= limit
             if state is None:
-                known[p.person_id] = _InPicture(now_ms, now_ms, in_reach, _size_px(p))
+                # Whoever comes into view because the head turns has been there all along
+                since_ms = now_ms if p.motion_state != "unknown" else now_ms - ARRIVAL_MS - 1
+                known[p.person_id] = _InPicture(since_ms, now_ms, in_reach, _size_px(p))
                 continue
             if state.in_reach and not in_reach:
                 state.size_px = _size_px(p)
@@ -239,6 +241,52 @@ class MultiPersonAttentionEngine:
         """Not somebody who has been sitting there all along and only now measures as near."""
         state = self._in_picture[person.person_id]
         return now_ms - state.since_ms <= ARRIVAL_MS or _size_px(person) >= ARRIVAL_GROWTH * state.size_px
+
+    def _glance(
+        self,
+        visible: list[Person3D],
+        valid_people: list[Person3D],
+        newcomers: list[Person3D],
+        calibration: HostCalibrationConfig,
+        *,
+        now_ms: int,
+    ) -> Person3D | None:
+        """Whoever hurries past, until they stop or are gone, or for a moment a newcomer.
+
+        Somebody right in front of the robot is not left alone for long: then it is a brief look, now and then.
+        """
+        att = calibration.attention
+
+        def somebody_else_is_here(person_id: str) -> bool:
+            others = [p.distance_m for p in valid_people if p.person_id != person_id]
+            return any(z is None or z <= calibration.stereo.engaged_zone_m for z in others)
+
+        if self._glance_target_id is not None:
+            person = next((p for p in visible if p.person_id == self._glance_target_id), None)
+            brief = somebody_else_is_here(self._glance_target_id)
+            on_time = self._last_glance_ms <= now_ms <= self._glance_until_ms  # the camera's clock may be set back
+            if not on_time or (person is None and brief):
+                self._glance_target_id = None
+                if self._glance_return_id is not None:  # back to whoever was followed before
+                    self._current_target_id, self._glance_return_id = self._glance_return_id, None
+            elif person is not None:
+                if person.motion_state != "stationary" and not brief:
+                    self._glance_until_ms = now_ms + att.newcomer_glance_ms
+                return person
+
+        may_look_away = (now_ms - self._last_glance_ms) >= att.newcomer_cooldown_ms
+        person = max((p for p in visible if p.person_id in self._passing_active), key=_size_px, default=None)
+        if person is not None and not may_look_away and somebody_else_is_here(person.person_id):
+            person = None
+        if person is None and may_look_away and self._current_target_id is not None:
+            person = next((p for p in newcomers if p.person_id != self._current_target_id), None)
+        if person is not None:
+            if self._glance_target_id is None:
+                self._glance_return_id = self._current_target_id
+            self._glance_target_id = person.person_id
+            self._glance_until_ms = now_ms + att.newcomer_glance_ms
+            self._last_glance_ms = now_ms
+        return person
 
     def _detect_events(
         self,
@@ -336,7 +384,9 @@ class MultiPersonAttentionEngine:
                 self._hand_raised_streak[p.person_id] = 0
                 self._hand_raised_active.discard(p.person_id)
 
-            if p.motion_state in ("moving_left", "moving_right") and (
+            if p.motion_state == "unknown":
+                pass  # leaves everybody as they were until the head is still again
+            elif p.motion_state in ("moving_left", "moving_right") and (
                 p.body_box is None or p.body_box.height >= PASSING_MIN_HEIGHT_PX
             ):
                 p_streak = self._passing_streak.get(p.person_id, 0) + 1
@@ -430,13 +480,13 @@ class MultiPersonAttentionEngine:
             mode = "directive"
             request_id = self._directive.request_id
             if self._directive.target_person_id:
-                chosen = next((p for p in valid_people if p.person_id == self._directive.target_person_id), None)
+                chosen = next((p for p in visible if p.person_id == self._directive.target_person_id), None)
             elif self._directive.target_name:
                 target_lower = self._directive.target_name.strip().lower()
                 chosen = next(
                     (
                         p
-                        for p in valid_people
+                        for p in visible
                         if p.name and p.identity_state == "identified" and p.name.strip().lower() == target_lower
                     ),
                     None,
@@ -505,43 +555,18 @@ class MultiPersonAttentionEngine:
                 mode = "speaker"
                 state = "tracking"
                 reason = "speaker_post_speech_dwell"
+                self._glance_target_id = None
 
-        # State 5: GLANCE_NEWCOMER (brief polite glance at newcomer/waver, returns cleanly)
+        # State 5: GLANCE (at whoever hurries past for as long as they do, and briefly at newcomers)
         if mode == "idle":
-            if self._glance_target_id is not None and now_ms <= self._glance_until_ms:
-                glanced = next((p for p in valid_people if p.person_id == self._glance_target_id), None)
-                if glanced is not None:
-                    chosen = glanced
-                    mode = "glance"
-                    state = "tracking"
-                    reason = "newcomer_polite_glance"
-                else:
-                    self._glance_target_id = None
-            elif (
-                newcomers
-                and self._current_target_id is not None
-                and (now_ms - self._last_glance_ms) >= att.newcomer_cooldown_ms
-            ):
-                candidate = next((p for p in newcomers if p.person_id != self._current_target_id), None)
-                if candidate is not None:
-                    self._glance_return_id = self._current_target_id
-                    self._glance_target_id = candidate.person_id
-                    self._glance_until_ms = now_ms + att.newcomer_glance_ms
-                    self._last_glance_ms = now_ms
-                    chosen = candidate
-                    mode = "glance"
-                    state = "tracking"
-                    reason = "newcomer_entered_glance"
+            chosen = self._glance(visible, valid_people, newcomers, calibration, now_ms=now_ms)
+            if chosen is not None:
+                mode = "glance"
+                state = "tracking"
+                reason = "glance_at_passer_or_newcomer"
 
         # State 6: AMBIENT_ENGAGED (hysteresis margin + dwell time prevents jerky switching)
-        if mode == "idle" and valid_people:
-            # If returning from a finished glance, prefer previous target if still present
-            if self._glance_target_id is not None and now_ms > self._glance_until_ms:
-                self._glance_target_id = None
-                if self._glance_return_id is not None:
-                    self._current_target_id = self._glance_return_id
-                    self._glance_return_id = None
-
+        if mode == "idle" and valid_people and self._glance_target_id is None:
             best_ambient = max(valid_people, key=lambda p: ambient_scores[p.person_id])
             current_obj = next((p for p in valid_people if p.person_id == self._current_target_id), None)
             if current_obj is None:

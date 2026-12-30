@@ -274,6 +274,7 @@ class PersonFaceReIDFusion:
         matcher: Callable[[np.ndarray], tuple[str | None, float, float]] | None = None,
         is_known: Callable[[str], bool] | None = None,
         face_reid_skipped: bool = False,
+        head_moving: bool = False,
     ) -> list[Person3D]:
         """Match faces to bodies 1-to-1, run gallery voting, and apply ReID/turn-away hold."""
         if is_known is not None:
@@ -293,7 +294,9 @@ class PersonFaceReIDFusion:
             else:
                 if person.body_box is not None:
                     dt_ms = now_ms - mem.last_seen_ms
-                    if 10 <= dt_ms <= 600:
+                    if head_moving:
+                        mem.velocity_xy_per_s = (0.0, 0.0)
+                    elif 10 <= dt_ms <= 600:
                         old_cx, old_cy = mem.last_box.center
                         new_cx, new_cy = person.body_box.center
                         dt_s = dt_ms / 1000.0
@@ -308,7 +311,9 @@ class PersonFaceReIDFusion:
                 mem.seen_frames += 1
             vx, vy = mem.velocity_xy_per_s
             person.velocity_px_per_s = (round(vx, 1), round(vy, 1))
-            if (
+            if head_moving:  # then everybody moves in the picture, and nobody can tell who really does
+                person.motion_state = "unknown"
+            elif (
                 mem.seen_frames >= 2
                 and person.body_box is not None
                 and person.body_box.is_valid()
