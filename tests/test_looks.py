@@ -248,6 +248,44 @@ def test_a_sentence_sent_before_it_was_complete_is_no_sentence_of_its_own(robot)
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("filler", ["嗯。", "……", "？！", " 。 "])
+def test_a_filler_does_not_take_the_place_of_a_question(robot, filler: str) -> None:
+    vlm = _Vlm(**{"这是什么": 0.2})
+    r = robot(vlm)
+
+    async def run() -> None:
+        await r.frames(1.0)
+        await asyncio.sleep(0.02)
+        question = asyncio.create_task(r.say("这是什么"))
+        await asyncio.sleep(0.05)
+        assert await r.say(filler) is None
+        answer = await question
+        assert answer is not None and answer.semantic_answer == "答:这是什么"
+        assert [said for said, _cup in vlm.looks if said != "background"] == ["这是什么"]
+
+    asyncio.run(run())
+
+
+def test_a_request_without_a_question_is_not_what_was_said_before(robot) -> None:
+    vlm = _Vlm()
+    r = robot(vlm)
+
+    async def run() -> None:
+        await r.frames(1.0)
+        await r.say("桌上有什么")
+        for later_ms in (1200, 8000):  # soon after it, and when it is no beginning of a sentence any more
+            r.now_ms += 1000
+            await r.frames(0.1)
+            just_look = VisionDirective(robot_id="r", request_id=f"look_{later_ms}", action="ask_vision")
+            assert (await r.session.handle_directive(just_look))["ok"]
+            r.now_ms += later_ms
+            await r.frames(0.1)
+            await r.ask("那这个呢")
+            assert "用户说“桌上有什么”" in vlm.prompts[-1] and "用户说“”" not in vlm.prompts[-1]
+
+    asyncio.run(run())
+
+
 def test_question_takes_over_from_a_background_look(robot) -> None:
     vlm = _Vlm(background=0.3)
     r = robot(vlm)

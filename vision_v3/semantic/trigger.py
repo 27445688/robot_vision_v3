@@ -27,6 +27,11 @@ _URGENT_EXPIRES_MS = 5_000  # after that it is no longer news
 _FLEETING_EVENT_PREFIX = "expression_changed:"
 
 
+def words_only(text: str) -> str:
+    """The text without punctuation and spaces: recognisers add those only when a sentence is complete."""
+    return "".join(filter(str.isalnum, text))
+
+
 def _worth_a_look(event: str) -> bool:
     return event.startswith(_TRIGGER_EVENT_PREFIXES) and not event.endswith(":eyes_closed")
 
@@ -96,7 +101,8 @@ class SemanticTriggerPolicy:
         """
         if not asr.is_final:
             return SemanticTriggerDecision(False, reason="asr_not_final")
-        if len(asr.text.strip()) < thresholds.asr_min_chars:
+        # Counting the full stop, “嗯。” took the place of the question that was being answered
+        if len(words_only(asr.text)) < thresholds.asr_min_chars:
             return SemanticTriggerDecision(False, reason="asr_too_short")
         if asr.utterance_id in self._answered:
             return SemanticTriggerDecision(False, reason="asr_duplicate")

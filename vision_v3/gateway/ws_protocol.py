@@ -159,6 +159,8 @@ async def _receive(websocket: WebSocket, lost: asyncio.Event) -> dict[str, Any]:
     finally:
         receiving.cancel()
         losing.cancel()
+        # Nothing goes on reading in the background, nor fails there without anybody noticing
+        await asyncio.gather(receiving, losing, return_exceptions=True)
 
 
 def _gaze_interval_s(websocket: WebSocket) -> float:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import importlib.util
 import json
 import ssl
@@ -28,7 +29,7 @@ from vision_v3.config import (
 from vision_v3.core.types import StereoFrame
 from vision_v3.gateway.http_api import create_app
 from vision_v3.gateway.tls import tls_files
-from vision_v3.gateway.ws_protocol import handle_brain_websocket, handle_robot_websocket
+from vision_v3.gateway.ws_protocol import _receive, handle_brain_websocket, handle_robot_websocket
 from vision_v3.session.manager import SessionManager
 
 
@@ -95,6 +96,33 @@ def test_a_connection_that_lost_a_message_is_ended_and_does_not_go_on_in_silence
         await asyncio.wait_for(serving, 1.0)
 
     asyncio.run(run())
+
+
+def test_nothing_is_left_behind_when_a_connection_is_given_up(caplog) -> None:
+    class Breaks:
+        """Fails in its own way when nobody waits for its next message any more."""
+
+        reading = False
+
+        async def receive(self) -> dict[str, Any]:
+            self.reading = True
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                raise RuntimeError("the socket is gone") from None
+            finally:
+                self.reading = False
+            return {}
+
+    async def run() -> None:
+        socket, lost = Breaks(), asyncio.Event()
+        asyncio.get_running_loop().call_later(0.01, lost.set)
+        assert await _receive(socket, lost) == {"type": "websocket.disconnect"}
+        assert not socket.reading and asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(run())
+    gc.collect()  # this is when asyncio complains about an error that nobody asked for
+    assert "never retrieved" not in caplog.text
 
 
 def test_the_brain_may_ask_for_fewer_positions_and_still_gets_the_newest(manager) -> None:
