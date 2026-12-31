@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import ssl
 import subprocess
 import sys
 import threading
@@ -126,8 +127,12 @@ class RotatingLogWriter:
 
 
 def probe_http_health(url: str, *, timeout_s: float = 3.0) -> tuple[bool, str]:
-    """Probe an HTTP health endpoint bypassing any system HTTP proxy."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """Probe an HTTP health endpoint bypassing any system HTTP proxy.
+
+    Only asks whether somebody answers, so it takes V3's own certificate as it is."""
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl._create_unverified_context())
+    )
     try:
         with opener.open(url, timeout=timeout_s) as resp:
             status = getattr(resp, "status", 0)
@@ -146,7 +151,8 @@ def resolve_health_urls(server_config_path: Path) -> tuple[str, str]:
     if v_host in {"0.0.0.0", "::", ""}:
         v_host = "127.0.0.1"
     v_port = int(svc.get("port") or 8780)
-    vision_health = f"http://{v_host}:{v_port}/health"
+    v_scheme = "https" if os.environ.get("VISION_V3_TLS_DIR", "").strip() else "http"  # vision_v3.gateway.tls
+    vision_health = f"{v_scheme}://{v_host}:{v_port}/health"
 
     base_url = str(vlm.get("base_url") or "http://127.0.0.1:8888/v1")
     parsed = urlparse(base_url)

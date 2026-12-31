@@ -12,13 +12,15 @@
 | 大脑 WebSocket | `/ws/v3/brain/{robot_id}` | 发送语音文本和指令，接收画面描述、情绪、人物和人脸坐标 |
 | HTTP | `/api/v3/*` | 调试、管理，或不便使用长连接的场景 |
 
-默认端口 8780。Python 端可直接使用 `edge_sender`（机器人）和 `brain_sdk`（大脑），两者都带断线重连和心跳。
+默认端口 8780。V3 开启加密后，地址改用 `wss://` 和 `https://`，见 [README](../README.md#大脑在另一台机器走公网连-v3)。Python 端可直接使用 `edge_sender`（机器人）和 `brain_sdk`（大脑），两者都带断线重连和心跳。
 
 **鉴权**：服务端设置环境变量 `VISION_V3_API_TOKEN` 后生效，未设置则全部放行。
 
 - 携带方式：`Authorization: Bearer <token>` 或 `X-API-Key: <token>`；WebSocket 还可以用 `?token=<token>`。
 - 失败表现：HTTP 返回 401；WebSocket 在握手阶段被拒绝，客户端看到的是 HTTP 403。
 - `GET /health` 始终不需要令牌。
+
+**消息发不出去**：对方 2 秒内收不走一条消息时，V3 断开这条 WebSocket。重新连接即可，状态以重连后的消息为准。
 
 **名字没有登记**：机器人登记表里有机器人用 LiveKit 时，只接受表里的 `robot_id`。其他名字的 WebSocket 握手和 HTTP 请求都返回 404，通常是名字写错了。
 
@@ -96,7 +98,7 @@
 
 连接后会先收到一条 `session_state`，之后主要是两种消息：
 
-- **`gaze_target`**：每处理一帧一条，是这一帧的**状态**：谁在、在哪、正在跟踪谁。漏掉几条没有关系，下一条是完整的。
+- **`gaze_target`**：每处理一帧一条，是这一帧的**状态**：谁在、在哪、正在跟踪谁。漏掉几条没有关系，下一条是完整的。用不着每帧都要时，在地址后面加 `?gaze_hz=4`，这条连接每秒最多收到 4 条，总是最新的。
 - **`vision_feedback`**：每看一次图一条，说明**发生了什么**：回答、描述、情绪和事件。每条都要处理。
 
 ### 上行
@@ -119,6 +121,7 @@
 ```
 
 - **每个完整句看一次图**，结果是一条带同样 `utterance_id` 的 `vision_feedback`。中间结果（`is_final: false`）可以不发，发了也不会触发看图。
+- **想早一点拿到结果**，可以在用户刚停下、还不确定说没说完时就当成完整句发一次；等确定了，句子变长就换一个 `utterance_id` 再发。3 秒内、开头相同的两句按一句算，前面那半句不会当成“上一句”告诉模型。
 - `speech_started_ago_ms` / `speech_ended_ago_ms`：发送这一刻，距离识别器报告“开始说话”“说完”过去了多少毫秒。V3 据此选用户说话时的画面。没有就不填，V3 会用最近 2 秒的画面。
 - `speaker_name`：声纹认出的姓名，可选，用来判断画面里谁在说话。
 - **不会有结果时**回复 `{"type": "asr_ack", "utterance_id": "…", "triggered": false}`：被更新的提问取代、重复发送、不足 2 个字，或者是中间结果。
@@ -213,7 +216,7 @@
 | `type` | 时机 |
 | :--- | :--- |
 | `vision_feedback` | 每次看图结束，无论由画面、语音还是对方的指令触发 |
-| `gaze_target` | 每处理完一帧，以及跟踪对象被指令改变时；与机器人通道的相同。大脑来不及接收时只保留最新一帧。关掉坐标后照常推送，但 `face_box`、`body_box` 都为空。没有画面时不推送 |
+| `gaze_target` | 每处理完一帧，以及跟踪对象被指令改变时；与机器人通道的相同。大脑来不及接收、或用 `gaze_hz` 限了速时，只保留最新一帧。关掉坐标后照常推送，但 `face_box`、`body_box` 都为空。没有画面时不推送 |
 | `session_state` / `directive_result` / `asr_ack` / `pong` / `error` | 对应请求的回复 |
 
 ## 5. 输出报文
@@ -315,7 +318,7 @@ WebSocket 外层信封为 `{"type": "vision_feedback", "robot_id", "source", "fe
 
 - `status`：`ok` 或 `failed`。失败时 `error` 是 `no_frame`（3 秒内没有画面）、`timeout`、`model_error` 或 `bad_output`（输出不完整），`semantic_answer` 为空，`scene_summary` 只有“画面中有1人：张三约1.3米。”这类感知摘要，没有画面时为空。
 - `trigger`：`asr`、`directive`、`scene_change`、`heartbeat`，含义见[架构文档第 6 节](ARCHITECTURE_V3.md#6-慢层什么时候看图semantictriggerpysessionlook_slotpy)。
-- `semantic_answer`：30 字以内。有人提问时是直接回答，用户的话与画面无关时为空；没人提问但画面有变化时，用一句话说明变化；定时刷新（`heartbeat`）时为空。因为表情或手里的东西去看图、但看不出明显表情或手里没东西时也为空，表示没有要说的。
+- `semantic_answer`：30 字以内。有人提问时是直接回答，用户的话与画面无关、或者问的是机器人自己时为空；没人提问但画面有变化时，用一句话说明变化；定时刷新（`heartbeat`）时为空。因为表情或手里的东西去看图、但看不出明显表情或手里没东西时也为空，表示没有要说的。
 - `scene_summary`：60–100 字的画面描述，写的是事实，由大脑用自己的口吻说出来。
 - `emotion`：正在对话的那个人的情绪；`person_emotions` 是每个人的情绪。共 9 种：
 

@@ -223,6 +223,31 @@ def test_newest_question_wins_and_knows_what_was_asked_before(robot) -> None:
     asyncio.run(run())
 
 
+def test_a_sentence_sent_before_it_was_complete_is_no_sentence_of_its_own(robot) -> None:
+    vlm = _Vlm()
+    r = robot(vlm)
+
+    async def run() -> None:
+        await r.frames(1.0)
+        await r.say("桌上有什么")
+        r.now_ms += 6000
+        await r.frames(0.1)
+        await r.say("你看我手里拿")
+        r.now_ms += 1200
+        await r.say("你看，我手里拿的什么？")
+        assert "用户说“桌上有什么”" in vlm.prompts[-1] and "你看我手里拿”" not in vlm.prompts[-1]
+        # Said again later it is a new sentence, and so is another one that comes quickly
+        r.now_ms += 1000
+        await r.say("那这个呢")
+        assert "用户说“你看，我手里拿的什么？”" in vlm.prompts[-1]
+        r.now_ms += 4000
+        await r.frames(0.1)
+        await r.say("那这个呢，好看吗")
+        assert "用户说“那这个呢”" in vlm.prompts[-1]
+
+    asyncio.run(run())
+
+
 def test_question_takes_over_from_a_background_look(robot) -> None:
     vlm = _Vlm(background=0.3)
     r = robot(vlm)
@@ -425,7 +450,8 @@ def test_the_model_is_told_what_this_look_is_for(robot) -> None:
         await asyncio.sleep(0.02)
         assert "P1刚进入画面" in vlm.prompts[-1] and "刚发生的变化，不能为空" in instruction()
         await r.say("今天上班好累啊")
-        assert "回答用户刚才说的话" in instruction() and "与画面无关时填空字符串" in instruction()
+        assert "要看画面才能答" in instruction() and "闲聊、玩笑、倾诉，一律填空字符串" in instruction()
+        assert "不是机器人本人" in instruction()  # “你是真人假人啊？” is not for the camera to answer
         await r.ask("左边有什么")
         assert "回答大脑的提问，不能为空" in instruction()
         await r.frames(20.0, fps=4, cup=True)  # the cup has long been held up when the refresh comes round

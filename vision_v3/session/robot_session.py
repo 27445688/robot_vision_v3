@@ -52,7 +52,13 @@ from vision_v3.session.views import choose_view, image_sharpness, who_was_speaki
 
 NO_FRAME_AFTER_MS = 3_000  # a camera silent for this long is down; its last frame is not "now"
 FOLLOW_UP_MS = 30_000  # "那这个呢" refers to a question at most this old
+DRAFT_MS = 3_000  # the same sentence, complete now, comes at most this much later
 VIDEO_DELAY_MS = 200  # from the camera to V3; whatever arrives sooner was taken before the request
+
+
+def _words(text: str) -> str:
+    """The text without punctuation and spaces: recognisers add those only when a sentence is complete."""
+    return "".join(filter(str.isalnum, text))
 
 
 @dataclass(slots=True)
@@ -697,6 +703,12 @@ class RobotSession:
         """
         now_ms = self.clock_ms()
         self._drop_texts_about_the_forgotten()
+        # To save time a brain may send a sentence before it is sure to be complete, and once more when it
+        # is. The first half is no exchange of its own: “上一句（0秒前）用户说‘你看我手里拿’” only confuses.
+        if self._exchanges:
+            asked_ms, text, _answer = self._exchanges[-1]
+            if now_ms - asked_ms <= DRAFT_MS and _words(question).startswith(_words(text)):
+                self._exchanges.pop()
         # The same question again means that the head has turned since: the old answer would mislead
         previous = next(
             (

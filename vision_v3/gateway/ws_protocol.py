@@ -22,6 +22,7 @@ import base64
 from collections import deque
 import io
 import json
+import math
 import struct
 import time
 from typing import Any
@@ -146,6 +147,30 @@ def _gaze_message(
     return message
 
 
+async def _receive(websocket: WebSocket, lost: asyncio.Event) -> dict[str, Any]:
+    """The next message, or a disconnect as soon as something could not be sent to the other side.
+
+    Left open, such a connection looks healthy from over there, pings included, and never says anything
+    again. Once it is closed, the other side connects anew and hears V3 again."""
+    receiving, losing = asyncio.create_task(websocket.receive()), asyncio.create_task(lost.wait())
+    try:
+        await asyncio.wait({receiving, losing}, return_when=asyncio.FIRST_COMPLETED)
+        return receiving.result() if receiving.done() else {"type": "websocket.disconnect"}
+    finally:
+        receiving.cancel()
+        losing.cancel()
+
+
+def _gaze_interval_s(websocket: WebSocket) -> float:
+    """``?gaze_hz=4``: no more than that many ``gaze_target`` a second on this connection. 0 for every frame."""
+    params = getattr(websocket, "query_params", None) or {}
+    try:
+        hz = float(params.get("gaze_hz") or 0)
+    except ValueError:
+        return 0.0
+    return 1.0 / hz if math.isfinite(hz) and hz > 0 else 0.0
+
+
 async def _open_session(websocket: WebSocket, robot_id: str, mgr: SessionManager) -> RobotSession | None:
     """The robot's session, or None after refusing the handshake."""
     if not check_ws_auth(websocket, mgr.server_config.service.auth_token_env):
@@ -181,6 +206,7 @@ async def handle_robot_websocket(
     await websocket.accept()
     send_lock = asyncio.Lock()
     closed = False
+    lost = asyncio.Event()  # something could not be sent
     pushed_keys_order: deque[tuple[Any, ...]] = deque()
     pushed_keys_set: set[tuple[Any, ...]] = set()
     local_directive_ids: set[str] = set()
@@ -216,6 +242,7 @@ async def handle_robot_websocket(
                     return True
         except Exception:
             closed = True
+            lost.set()
             return False
 
     async def push_error(code: str, detail: str, *, request_id: str | None = None) -> None:
@@ -409,7 +436,7 @@ async def handle_robot_websocket(
     result_task = asyncio.create_task(result_worker())
     try:
         while True:
-            msg = await websocket.receive()
+            msg = await _receive(websocket, lost)
             mtype = msg.get("type")
             if mtype == "websocket.disconnect":
                 break
@@ -528,8 +555,8 @@ async def handle_brain_websocket(
     Allows the LLM/Dialog Brain backend to connect independently of the embedded robot:
       - Uplink: ``asr``, ``directive``, ``get_state``, ``ping``
       - Downlink: ``vision_feedback`` for every look (scene change, wave, ASR, directive),
-        ``gaze_target`` for every frame, ``directive_result``, ``asr_ack``, ``session_state``,
-        ``pong``, ``error``.
+        ``gaze_target`` for every frame (``?gaze_hz=4``: at most four a second), ``directive_result``,
+        ``asr_ack``, ``session_state``, ``pong``, ``error``.
     """
     session = await _open_session(websocket, robot_id, mgr)
     if session is None:
@@ -539,12 +566,14 @@ async def handle_brain_websocket(
     await websocket.accept()
     send_lock = asyncio.Lock()
     closed = False
+    lost = asyncio.Event()  # something could not be sent
     pushed_keys_order: deque[tuple[Any, ...]] = deque()
     pushed_keys_set: set[tuple[Any, ...]] = set()
     local_directive_ids: set[str] = set()
     bg_tasks: set[asyncio.Task[Any]] = set()
 
     # Only the newest frame waits here, so a slow link to the brain loses frames instead of delaying them
+    gaze_interval_s = _gaze_interval_s(websocket)
     latest_gaze_slot: dict[str, Any] = {"item": None}
     gaze_ready = asyncio.Event()
 
@@ -570,6 +599,7 @@ async def handle_brain_websocket(
                     return True
         except Exception:
             closed = True
+            lost.set()
             return False
 
     async def push_error(code: str, detail: str, *, request_id: str | None = None) -> None:
@@ -614,6 +644,7 @@ async def handle_brain_websocket(
             item, latest_gaze_slot["item"] = latest_gaze_slot["item"], None
             if item is not None:
                 await safe_send(_gaze_message(session, *item))
+                await asyncio.sleep(gaze_interval_s)  # meanwhile the newest frame takes the slot
 
     def _validate_robot_id(payload_dict: dict[str, Any]) -> dict[str, Any]:
         out = dict(payload_dict)
@@ -678,7 +709,7 @@ async def handle_brain_websocket(
         await safe_send({"type": "session_state", "robot_id": rid, "state": session.state_snapshot()})
 
         while True:
-            msg = await websocket.receive()
+            msg = await _receive(websocket, lost)
             mtype = msg.get("type")
             if mtype == "websocket.disconnect":
                 break

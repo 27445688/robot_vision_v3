@@ -107,7 +107,13 @@ SYSTEM_PROMPT_V3 = (
 
 # What belongs into semantic_answer depends on why V3 looks. The code knows that, so every look gets
 # the one instruction that applies. Given all of them as conditions, the model mixed the cases up.
-_ANSWER_THE_USER = "semantic_answer 的要求：只有需要看画面才能回答时，才用画面事实回答用户刚才说的话；闲聊、问候、倾诉情绪或与画面无关时填空字符串，不要陪聊。"
+# Told only to stay silent about small talk, it still spoke for the robot in 20 of 44 looks that needed no
+# picture ("你是真人假人啊？" -> "我是桌面机器人"), and the brain took that for something seen; so, in 7 of 44.
+_ANSWER_THE_USER = (
+    "semantic_answer 的要求：你只是眼睛，不是机器人本人。用户这句话要看画面才能答，或者说的就是画面里看得见的东西，才用一句画面事实填写；"
+    "问机器人自己（会不会、怕不怕、喜不喜欢、怎么知道、说过什么）、问气味声音冷热、闲聊、玩笑、倾诉，一律填空字符串。"
+    "不要用“我”，不要复述用户的话，不要陪聊。"
+)
 _ANSWER_THE_BRAIN = "semantic_answer 的要求：直接回答大脑的提问，不能为空；看不到就说看不到。"
 _TELL_THE_CHANGE = "semantic_answer 的要求：没有人提问，用一句话说明刚发生的变化，不能为空。"
 _NOTHING_TO_SAY = "semantic_answer 的要求：没有人提问，也没有新变化，填空字符串。"
